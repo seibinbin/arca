@@ -1123,18 +1123,25 @@ function bfLateClosingNote_(rowsAfter,events){
  * Setoran investasi FIFO.
  * ------------------------------------------------------------------ */
 function bfInvestPlan_(rowsOrIdx){
-  const idx=bfIndex_(rowsOrIdx),start=idx.startMonth,now=bfMonth_(),months={};
+  const idx=bfIndex_(rowsOrIdx),start=idx.startMonth,now=bfMonth_(),months={},depByMonth={};
   let deposited=0,withdrawn=0;
   if(start)idx.effective.forEach(function(r){
-    if(String(r.at).slice(0,7)<start)return;
-    if(r.kind==='InvestmentBuy')deposited+=r.amount;
-    else if(r.kind==='InvestmentSell')withdrawn+=r.amount;
+    const em=String(r.at).slice(0,7);
+    if(em<start)return;
+    if(r.kind==='InvestmentBuy'){
+      deposited+=r.amount;
+      const bucket=em>now?now:em;
+      depByMonth[bucket]=(depByMonth[bucket]||0)+r.amount;
+    } else if(r.kind==='InvestmentSell')withdrawn+=r.amount;
   });
-  let pool=deposited,due=0,m=start,guard=0;
+  let pool=deposited,due=0,m=start,guard=0,carryDue=0,carrySurplus=0;
   while(start&&m<=now&&guard++<600){
     const plan=bfBudget_(idx,m).planned[3],covered=Math.min(plan,pool);
     pool-=covered;due+=plan-covered;
-    months[m]={plan:plan,covered:covered,due:plan-covered};
+    const totalPlan=plan+carryDue,avail=carrySurplus+(depByMonth[m]||0);
+    const totalCovered=Math.min(totalPlan,avail),totalDue=totalPlan-totalCovered;
+    months[m]={plan:plan,covered:covered,due:plan-covered,carryIn:carryDue,totalPlan:totalPlan,totalCovered:totalCovered,totalDue:totalDue};
+    carryDue=totalDue;carrySurplus=Math.max(0,avail-totalPlan);
     m=bfNextMonth_(m);
   }
   return {months:months,deposited:deposited,withdrawn:withdrawn,due:due,surplus:pool};
@@ -1142,6 +1149,10 @@ function bfInvestPlan_(rowsOrIdx){
 function bfInvestText_(iv,month,plan){
   const mi=iv.months[month];
   if(!mi)return 'rencana '+bfRp_(plan)+(plan?' (sebelum saldo awal, tidak dihitung)':'');
+  if(mi.carryIn>0){
+    return 'rencana '+bfRp_(mi.totalPlan)+' ('+bfRp_(mi.plan)+' + '+bfRp_(mi.carryIn)+' bulan lalu) · disetor '+bfRp_(mi.totalCovered)+
+      (mi.totalDue>0?' · kurang '+bfRp_(mi.totalDue):(mi.totalPlan>0?' ✓':''));
+  }
   let t='rencana '+bfRp_(mi.plan)+' · disetor '+bfRp_(mi.covered)+(mi.due>0?' · kurang '+bfRp_(mi.due):mi.plan>0?' ✓':'');
   if(iv.due-mi.due>0)t+=' (bulan lain kurang '+bfRp_(iv.due-mi.due)+')';
   if(iv.surplus>0)t+=' · kelebihan '+bfRp_(iv.surplus)+' untuk bulan berikutnya';
@@ -1544,7 +1555,8 @@ function bfMiniAppData_(rows,month){
     budget:{income:b.income,spent:b.spent,cashFlow:b.cashFlow,planned:b.planned,ratio:bfRatioAt_(idx,month===now?today:month+'-31'),
       needs:b.needs,wants:b.wants,unknown:b.unknown,wantsBudget:b.wantsBudget,wantsCut:b.wantsCut,wantsCarryIn:b.wantsCarryIn,
       netContrib:b.netContrib,savingLimit:b.savingLimit,fundSpent:b.fundSpent,swept:c.swept,sweep:c.sweep,subcategories:subs,
-      invest:{plan:b.planned[3],tracked:!!mi,covered:mi?mi.covered:0,due:mi?mi.due:0,dueAll:iv.due,surplus:iv.surplus}},
+      invest:{plan:b.planned[3],tracked:!!mi,covered:mi?mi.covered:0,due:mi?mi.due:0,dueAll:iv.due,surplus:iv.surplus,
+        carryIn:mi?mi.carryIn:0,totalPlan:mi?mi.totalPlan:b.planned[3],totalCovered:mi?mi.totalCovered:0,totalDue:mi?mi.totalDue:b.planned[3]}},
     attention:{count:unc.length,total:unc.reduce(function(n,r){return n+r.amount;},0)},
     uncategorized:unc.slice().reverse().map(bfMiniTx_),
     recent:recent,transactions:transactions,funds:funds,loans:loans,trend:trend};

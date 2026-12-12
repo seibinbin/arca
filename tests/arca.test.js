@@ -509,3 +509,29 @@ test('7. Mini App API enforces HMAC auth and executes full interactive write lif
   assert.equal(res.ok, true);
   assert.equal(res.transactions.some((t) => t.id === kopiTx.id), false);
 });
+
+test('8. Investment plan carries unpaid previous month balance into cumulative current month target', () => {
+  const h = createHarness({ now: '2026-11-10T05:00:00Z' });
+  h.sendText('/saldoawal 1000000');
+  h.sendText('gajian 1105000'); // 10% -> 110500 investment plan
+
+  h.setNow('2026-12-12T05:00:00Z');
+  h.sendText('gajian 950000'); // 10% -> 95000 investment plan
+
+  const initData = h.signInitData(1001);
+  let res = h.callMini({ initData, action: 'read' });
+  assert.equal(res.ok, true);
+  assert.equal(res.budget.invest.plan, 95000);
+  assert.equal(res.budget.invest.carryIn, 110500);
+  assert.equal(res.budget.invest.totalPlan, 205500);
+  assert.equal(res.budget.invest.totalCovered, 0);
+  assert.equal(res.budget.invest.totalDue, 205500);
+
+  // Deposit 50k in month 2 -> reduces totalDue from 205500 to 155500
+  res = h.callMini({ initData, action: 'create', payload: { kind: 'InvestmentBuy', amount: 50000 } });
+  assert.equal(res.ok, true);
+  assert.equal(res.budget.invest.totalPlan, 205500);
+  assert.equal(res.budget.invest.totalCovered, 50000);
+  assert.equal(res.budget.invest.totalDue, 155500);
+  assert.equal(res.budget.invest.dueAll, 155500);
+});
