@@ -1,0 +1,70 @@
+name: Deploy Arca
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm test
+
+  deploy-pages:
+    needs: test
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: miniapp
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  deploy-apps-script:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Push and deploy Apps Script via clasp
+        env:
+          CLASP_RC_JSON: ${{ secrets.CLASP_RC_JSON }}
+          SCRIPT_ID: ${{ secrets.SCRIPT_ID }}
+          DEPLOYMENT_ID: ${{ secrets.DEPLOYMENT_ID }}
+        run: |
+          if [ -z "$CLASP_RC_JSON" ] || [ -z "$SCRIPT_ID" ] || [ -z "$DEPLOYMENT_ID" ]; then
+            echo "Skipping Apps Script deploy: configure CLASP_RC_JSON, SCRIPT_ID, and DEPLOYMENT_ID secrets first."
+            exit 0
+          fi
+          printf '%s' "$CLASP_RC_JSON" > ~/.clasprc.json
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync(".clasp.json", JSON.stringify({
+              scriptId: process.env.SCRIPT_ID,
+              rootDir: "apps-script"
+            }, null, 2));
+          '
+          npx @google/clasp push --force
+          npx @google/clasp deploy -i "$DEPLOYMENT_ID" -d "Arca ${GITHUB_SHA::7}"

@@ -1,0 +1,2014 @@
+/** Arca v2.0.0 — Google Apps Script. All .gs files share one global scope.
+ * Evolusi dari Binbin Finance v1.5.0:
+ * - Rebrand ke Arca dengan kompatibilitas penuh terhadap sheet Transactions/Dashboard/Analytics/Loans lama.
+ * - Single-pass index (bfIndex_) agar kalkulasi ledger cepat meski baris ribuan.
+ * - Siklus sinking fund lengkap: event FundClose + command `hapus fund <nama>` / `/hapusfund <nama>`.
+ * - Edit, kategorikan, subkategori, & batal berdasarkan deskripsi (tanpa wajib hafal #ID) + inline picker.
+ * - Aturan otomatis (/aturan) ikut mengingat subkategori + kamus kata kunci Indonesia yang diperluas.
+ * - Mini App write API (create, categorize, edit, cancel, fund_create/allocate/release/expense/close, loan_pay, ratio).
+ * Format kolom sheet Transactions (A:M) tidak berubah. */
+const BF = {
+  name:'Arca', version:'2.0.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:2,
+  analytics:'Analytics', help:'README', defaultAccount:'Utama',
+  headers:['Tanggal','Deskripsi','Nominal (Rp)','Kategori','Update ID','Jenis','Fund','Status','Akun','Subkategori','Tujuan','Meta JSON','Tanggal Efektif'],
+  categories:['Needs','Wants','Uncategorized'],
+  subcategories:['Food & Drink','Transport','Entertainment','Education','Bills','Health','Shopping','Personal','Other'],
+  ratio:[20,20,50,10],
+  palette:{navy:'#16283D',deep:'#233B58',teal:'#177E79',light:'#F3F7FB',white:'#FFFFFF',muted:'#65768A',red:'#BA4D52',blue:'#276CA8',purple:'#7857AF',gold:'#B98937',line:'#E2EAF3'}
+};
+function bfProp_(name,required) {
+  const v=PropertiesService.getScriptProperties().getProperty(name);
+  if(required && !v) throw new Error('Script Property belum diisi: '+name);
+  return v || '';
+}
+function bfNow_(){return new Date();}
+let BF_CLOCK_=null;
+function bfClock_(){return BF_CLOCK_?new Date(BF_CLOCK_.getTime()):bfNow_();}
+function bfMessageClock_(unixSeconds){
+  const n=Number(unixSeconds);
+  if(!Number.isFinite(n)||n<=0)return null;
+  const t=Math.floor(n)*1000;
+  if(t>bfNow_().getTime()+5*60*1000)return null;
+  return new Date(t);
+}
+function bfDate_(date,format){return Utilities.formatDate(date || bfClock_(),BF.tz,format || 'yyyy-MM-dd');}
+function bfMonth_(date){return bfDate_(date,'yyyy-MM');}
+function bfRp_(amount){return (amount<0?'-':'')+'Rp'+Math.round(Math.abs(amount)).toLocaleString('id-ID');}
+function bfHtml_(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function bfSafe_(s){const v=String(s||'');return /^[=+@\-]/.test(v)?"'"+v:v;}
+function bfJson_(obj){return JSON.stringify(obj||{});}
+function bfObject_(s){try{return typeof s==='object'&&s!==null?s:JSON.parse(s||'{}');}catch(_){return {};}}
+function bfClean_(s){return String(s||'').trim().replace(/\s+/g,' ');}
+function bfName_(s){return bfClean_(s).toLowerCase();}
+function bfAssert_(cond,msg){if(!cond)throw new Error(msg);}
+function bfMoney_(raw){
+  const m=String(raw||'').trim().match(/^(?:rp\.?\s*)?([\d.,]+)\s*(k|rb|ribu|jt|juta)?$/i);
+  if(!m)return null;
+  const num=m[1],suffix=(m[2]||'').toLowerCase();
+  let n;
+  if(suffix){
+    const d=num.match(/^(\d+)(?:[.,](\d{1,2}))?$/);
+    if(!d)return null;
+    const mult=(suffix==='jt'||suffix==='juta')?1000000:1000,frac=d[2]||'';
+    n=Number(d[1])*mult+(frac?Number(frac)*mult/Math.pow(10,frac.length):0);
+  } else {
+    if(!/^\d+$/.test(num)&&!/^\d{1,3}([.,])\d{3}(?:\1\d{3})*$/.test(num))return null;
+    n=Number(num.replace(/[.,]/g,''));
+  }
+  return Number.isSafeInteger(n)&&n>=0&&n<=10000000000?n:null;
+}
+function bfParseAmount_(v){
+  if(typeof v==='number')return Number.isSafeInteger(v)&&v>=0&&v<=10000000000?v:null;
+  return bfMoney_(String(v==null?'':v));
+}
+/** Nama bulan Indonesia lengkap dan singkatan, dipakai untuk tanggal transaksi dan jatuh tempo. */
+const BF_MONTHS={jan:1,januari:1,januri:1,feb:2,februari:2,mar:3,maret:3,apr:4,april:4,mei:5,jun:6,juni:6,jul:7,juli:7,
+  agu:8,agt:8,ags:8,agustus:8,sep:9,sept:9,september:9,okt:10,oktober:10,nov:11,november:11,des:12,desember:12};
+const BF_AMOUNT_IN_TEXT=/(?:^|[^\p{L}\p{N}])(?:rp\.?\s*)?(?:\d+(?:[.,]\d+)?\s*(?:k|rb|ribu|jt|juta)|\d{1,3}(?:[.,]\d{3})+|[1-9]\d{3,9})(?=$|[^\p{L}\p{N}])/iu;
+function bfRedact_(s){
+  let out=String(s===undefined||s===null?'':s).replace(/bot\d+:[A-Za-z0-9_-]+/g,'bot<redacted>').replace(/access_key=[^&\s"']+/gi,'access_key=<redacted>');
+  try{
+    const p=PropertiesService.getScriptProperties();
+    ['BOT_TOKEN','WEBHOOK_SECRET'].forEach(function(k){const v=p.getProperty(k);if(v&&v.length>=8)out=out.split(v).join('<redacted>');});
+  }catch(_){}
+  return out;
+}
+function bfPositive_(amount){return Number.isSafeInteger(amount)&&amount>0;}
+function bfBudgetParts_(amount,ratio){
+  const n=Math.round(amount*ratio[0]/100),w=Math.round(amount*ratio[1]/100),s=Math.round(amount*ratio[2]/100);
+  return [n,w,s,amount-n-w-s];
+}
+function bfMoneyFmt_(){return '"Rp" #,##0;[Red]"-Rp" #,##0';}
+function bfDateFromISO_(date){return new Date(date+'T12:00:00+07:00');}
+function bfValidIsoDate_(iso){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(String(iso||'')))return false;
+  return bfDate_(bfDateFromISO_(iso))===iso;
+}
+function bfNormDate_(value){
+  if(value instanceof Date) return bfDate_(value);
+  const m=String(value||'').match(/^(\d{4}-\d\d-\d\d)/);
+  return m?m[1]:bfDate_();
+}
+function bfIsBeforeOrEqual_(a,b){return String(a)<=String(b);}
+function bfLabel_(iso){const months=['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];return months[Number(iso.slice(5,7))-1]+' '+iso.slice(0,4);}
+function bfBar_(used,max){if(max<=0)return '—';const p=Math.max(0,Math.round(used/max*100));const f=Math.min(10,Math.round(Math.min(p,100)/10));return '▰'.repeat(f)+'▱'.repeat(10-f)+' '+p+'%';}
+
+/** Sheet storage — column layout A:M unchanged. */
+function bfSS_(){return SpreadsheetApp.openById(bfProp_('SPREADSHEET_ID',true));}
+function bfSheet_(){
+  const ss=bfSS_();let sh=ss.getSheetByName(BF.sheet);
+  if(!sh)sh=ss.insertSheet(BF.sheet);
+  if(sh.getLastRow()===0)sh.getRange(1,1,1,BF.headers.length).setValues([BF.headers]);
+  else BF.headers.forEach(function(name,i){if(!sh.getRange(1,i+1).getValue())sh.getRange(1,i+1).setValue(name);});
+  return sh;
+}
+function bfRaw_(){const sh=bfSheet_(),n=sh.getLastRow();return n<=1?[]:sh.getRange(2,1,n-1,BF.headers.length).getValues();}
+function bfRow_(raw,idx){
+  const meta=bfObject_(raw[11]);
+  return {idx:idx,id:String(raw[4]),at:bfNormDate_(raw[12] || raw[0]),timestamp:raw[0],desc:String(raw[1]||''),
+    amount:Number(raw[2])||0,category:String(raw[3]||''),kind:String(raw[5]||''),fund:bfName_(raw[6]),
+    status:String(raw[7]||'Active'),account:bfName_(raw[8]||BF.defaultAccount),subcategory:String(raw[9]||''),
+    destination:bfName_(raw[10]),meta:meta};
+}
+function bfAll_(){return bfRaw_().map(function(r,i){return bfRow_(r,i);});}
+function bfNew_(kind,description,amount,extra){
+  return Object.assign({kind:kind,desc:description,amount:amount,category:'System',fund:'',account:bfName_(BF.defaultAccount),
+    subcategory:'',destination:'',at:bfDate_(),meta:{}},extra||{});
+}
+function bfEntryId_(updateId,i,count){return count===1?String(updateId):String(updateId)+':'+(i+1);}
+function bfAppend_(entries,updateId){
+  if(!entries.length)return;
+  const sh=bfSheet_();const stamp=bfDate_(bfClock_(),'yyyy-MM-dd HH:mm:ss');
+  const values=entries.map(function(e,i){
+    const id=bfEntryId_(updateId,i,entries.length);
+    const meta=Object.assign({},e.meta||{}, {source_update_id:String(updateId)});
+    return [stamp,bfSafe_(e.desc),e.amount,e.category||'System',id,e.kind,e.fund||'','Active',e.account||BF.defaultAccount,
+      e.subcategory||'',e.destination||'',bfJson_(meta),e.at||bfDate_()];
+  });
+  const start=sh.getLastRow()+1,need=start+values.length-1,max=sh.getMaxRows();
+  if(need>max){
+    const add=Math.max(need-max,500);
+    sh.insertRowsAfter(max,add);
+    sh.getRange(max+1,3,add,1).setNumberFormat(bfMoneyFmt_());
+    sh.getRange(max+1,5,add,1).setNumberFormat('@');
+  }
+  sh.getRange(start,1,values.length,BF.headers.length).setValues(values);
+  SpreadsheetApp.flush();
+}
+function bfAlready_(rows,updateId){const id=String(updateId);return rows.some(function(r){return r.id===id||r.id.indexOf(id+':')===0;});}
+
+/** Applies legacy Undone plus immutable Cancel/Correction rows, merging nested meta patches safely. */
+function bfEffective_(rows){
+  const cancels={},corrections={};
+  rows.forEach(function(r){if(r.status!=='Undone'&&r.kind==='Cancel')cancels[String(r.meta.ref)]=true;});
+  rows.forEach(function(r){
+    if(r.status==='Undone')return;
+    if(r.kind==='Correction'&&!cancels[r.id]){
+      const ref=String(r.meta.ref),prev=corrections[ref]||{},patch=r.meta.patch||{};
+      const mergedMeta=(prev.meta||patch.meta)?Object.assign({},prev.meta||{},patch.meta||{}):undefined;
+      corrections[ref]=Object.assign({},prev,patch);
+      if(mergedMeta)corrections[ref].meta=mergedMeta;
+    }
+  });
+  return rows.filter(function(r){return r.status!=='Undone'&&!cancels[r.id]&&r.kind!=='Cancel'&&r.kind!=='Correction';})
+    .map(function(r){
+      const patch=corrections[r.id];
+      if(!patch)return r;
+      const out=Object.assign({},r,patch);
+      if(patch.meta)out.meta=Object.assign({},r.meta||{},patch.meta);
+      return out;
+    });
+}
+/** Single-pass ledger index so projections iterate effective rows & monthly buckets once per request. */
+function bfIndex_(rowsOrIdx){
+  if(rowsOrIdx&&rowsOrIdx._idx)return rowsOrIdx;
+  const rows=Array.isArray(rowsOrIdx)?rowsOrIdx:[];
+  const effective=bfEffective_(rows),byMonth={};
+  let startMonth=null;
+  effective.forEach(function(r){
+    const m=String(r.at||'').slice(0,7);
+    if(m){if(!byMonth[m])byMonth[m]=[];byMonth[m].push(r);}
+    if(!startMonth&&r.kind==='OpeningBalance'&&m)startMonth=m;
+  });
+  return {_idx:true,raw:rows,effective:effective,byMonth:byMonth,startMonth:startMonth};
+}
+function bfTx_(rowsOrIdx){return bfIndex_(rowsOrIdx).effective.filter(function(r){return ['Action','BudgetRule','AccountCreate','Reminder','ReminderDelete','ResetMarker'].indexOf(r.kind)<0;});}
+function bfApply_(baseOrIdx,events){
+  const base=(baseOrIdx&&baseOrIdx._idx)?baseOrIdx.raw:baseOrIdx;
+  const sim=events.map(function(e,i){return Object.assign({id:'sim-'+i,status:'Active',idx:base.length+i},e);});
+  return bfEffective_(base.concat(sim));
+}
+
+/** Ledger projections: deterministic, no writes. */
+function bfFunds_(rowsOrIdx){
+  const funds={emergency:{name:'emergency',balance:0,target:null,closed:false}};
+  bfIndex_(rowsOrIdx).effective.forEach(function(r){
+    if(['FundAllocation','FundRelease','FundExpense','FundTarget','FundClose','Refund','Sweep'].indexOf(r.kind)<0)return;
+    const name=bfName_(r.fund);
+    if(!name)return;
+    if(!funds[name])funds[name]={name:name,balance:0,target:null,closed:false};
+    if(r.kind==='FundTarget'){funds[name].target=r.amount>0?r.amount:null;funds[name].closed=false;}
+    else if(r.kind==='FundAllocation'||r.kind==='Sweep'){funds[name].balance+=r.amount;funds[name].closed=false;}
+    else if(r.kind==='FundRelease'||r.kind==='FundExpense')funds[name].balance-=r.amount;
+    else if(r.kind==='Refund'&&r.meta.fundRefund)funds[name].balance+=r.amount;
+    else if(r.kind==='FundClose'){funds[name].closed=true;funds[name].target=null;}
+  });
+  return funds;
+}
+function bfReserved_(funds){return Object.keys(funds).reduce(function(n,k){return n+funds[k].balance;},0);}
+function bfVisibleFunds_(funds){
+  return Object.keys(funds).sort(function(a,b){return a==='emergency'?-1:b==='emergency'?1:a.localeCompare(b);})
+    .map(function(k){return funds[k];})
+    .filter(function(f){return !(f.closed&&f.balance===0)&&(f.balance!==0||f.target!==null||f.name==='emergency');});
+}
+function bfAccounts_(rowsOrIdx){
+  const idx=bfIndex_(rowsOrIdx),result={[bfName_(BF.defaultAccount)]:0};
+  const effective=idx.effective,openingAt={};
+  effective.forEach(function(r,i){if(r.kind==='OpeningBalance'){
+    const account=bfName_(r.account || BF.defaultAccount);
+    openingAt[account]=i;
+  }});
+  Object.keys(openingAt).forEach(function(account){result[account]=effective[openingAt[account]].amount;});
+  effective.forEach(function(r,i){
+    const account=bfName_(r.account||BF.defaultAccount);
+    if(!(account in result))result[account]=0;
+    if(r.kind==='AccountCreate'&&!(bfName_(r.desc) in result))result[bfName_(r.desc)]=0;
+    if(i<=(openingAt[account]===undefined?-1:openingAt[account]))return;
+    if(['Income','Refund','InvestmentSell','BalanceAdjustment','LoanBorrow','LoanCollect'].indexOf(r.kind)>=0)result[account]+=r.amount;
+    if(['Expense','FundExpense','InvestmentBuy','LoanLend','LoanRepay'].indexOf(r.kind)>=0)result[account]-=r.amount;
+    if(r.kind==='Transfer'){
+      result[account]-=r.amount;
+      if(!(r.destination in result))result[r.destination]=0;
+      result[r.destination]+=r.amount;
+    }
+  });
+  const liquid=Object.keys(result).reduce(function(n,k){return n+result[k];},0);
+  const funds=bfFunds_(idx);
+  return {byAccount:result,total:liquid,reserved:bfReserved_(funds),free:liquid-bfReserved_(funds),funds:funds,
+    hasOpening:Object.keys(openingAt).length>0};
+}
+function bfRatioAt_(rowsOrIdx,at){
+  const date=String(at||bfDate_());let selected=BF.ratio.slice(),best='';
+  bfIndex_(rowsOrIdx).effective.forEach(function(r){
+    if(r.kind!=='BudgetRule')return;
+    const effective=String(r.meta.effective||r.at);
+    if(effective<=date&&effective>=best&&Array.isArray(r.meta.ratio)&&r.meta.ratio.length===4){
+      selected=r.meta.ratio.map(Number);best=effective;
+    }
+  });
+  return selected;
+}
+function bfBudget_(rowsOrIdx,month){
+  const idx=bfIndex_(rowsOrIdx),monthRows=idx.byMonth[month]||[];
+  let income=0,needs=0,wants=0,unknown=0,refund=0,expenseFund=0,contrib=0,released=0,swept=0,debtFlow=0;
+  const planned=[0,0,0,0];const categories={};const subcats={};
+  monthRows.forEach(function(r){
+    if(r.kind==='Income'){
+      income+=r.amount;
+      const allocation=Array.isArray(r.meta.allocation)?r.meta.allocation:bfBudgetParts_(r.amount,BF.ratio);
+      for(let i=0;i<4;i++)planned[i]+=allocation[i];
+    }
+    if(r.kind==='Sweep'){swept+=r.amount;contrib+=r.amount;}
+    if(r.kind==='FundAllocation')contrib+=r.amount;
+    if(r.kind==='FundRelease')released+=r.amount;
+    if(r.kind==='Expense'||r.kind==='FundExpense'||r.kind==='Refund'){
+      const sign=r.kind==='Refund'?-1:1;
+      if(r.kind==='FundExpense')expenseFund+=r.amount;
+      if(r.kind==='Expense'||r.kind==='Refund'){
+        if(r.category==='Needs')needs+=sign*r.amount;
+        else if(r.category==='Wants')wants+=sign*r.amount;
+        else unknown+=sign*r.amount;
+      }
+      const cat=r.category||'Uncategorized',sub=r.subcategory||bfSub_(r.desc);
+      categories[cat]=(categories[cat]||0)+sign*r.amount;
+      subcats[sub]=(subcats[sub]||0)+sign*r.amount;
+      refund+=r.kind==='Refund'?r.amount:0;
+    }
+    if(r.kind==='LoanBorrow'||r.kind==='LoanCollect')debtFlow+=r.amount;
+    else if(r.kind==='LoanLend'||r.kind==='LoanRepay')debtFlow-=r.amount;
+  });
+  const spent=Object.values(categories).reduce(function(a,b){return a+b;},0);
+  return {month:month,income:income,planned:planned,needs:needs,wants:wants,unknown:unknown,
+    spent:spent,refund:refund,fundSpent:expenseFund,contrib:contrib,released:released,
+    netContrib:contrib-released,swept:swept, savingLimit:planned[2]+swept,
+    needsLeft:planned[0]-needs,wantsLeft:planned[1]-wants,categories:categories,subcategories:subcats,
+    cashFlow:income-spent,debtCashFlow:debtFlow};
+}
+function bfCheckState_(rowsOrIdx){
+  const idx=bfIndex_(rowsOrIdx),s=bfAccounts_(idx);
+  if(s.hasOpening){
+    if(s.total<0)throw new Error('Saldo likuid menjadi negatif.');
+    if(s.free<0)throw new Error('Uang bebas tidak cukup; dana fund tidak boleh terpakai diam-diam.');
+  }
+  Object.keys(s.funds).forEach(function(k){if(s.funds[k].balance<0)throw new Error('Saldo fund '+k+' tidak cukup.');});
+  bfLoans_(idx);
+  return s;
+}
+function bfAllStats_(rowsOrIdx){
+  const idx=bfIndex_(rowsOrIdx),account=bfAccounts_(idx),loans=bfLoans_(idx);
+  return {account:account,loans:loans,netWorth:account.total+loans.receivable-loans.payable};
+}
+function bfSub_(desc){
+  const s=String(desc||'').toLowerCase();
+  if(/\b(makan|nasi|sarapan|kopi|minum|restoran|warung|snack|jajan|ayam|es teh|gofood|grabfood|shopeefood|bakso|mie|soto|sate|warteg|galon|boba|starbucks|fore|kenangan|cafe|kafe)\b/.test(s))return 'Food & Drink';
+  if(/\b(bensin|parkir|ojek|gojek|grab|transport|motor|kereta|bus|ojol|tol|servis|tambal|oli)\b/.test(s))return 'Transport';
+  if(/\b(game|games|stik|controller|steam|film|bioskop|hiburan|nongkrong|konser|netflix|spotify|novel|liburan)\b/.test(s))return 'Entertainment';
+  if(/\b(buku|kuliah|kursus|sekolah|fotokopi|pendidikan)\b/.test(s))return 'Education';
+  if(/\b(listrik|air|pulsa|internet|wifi|tagihan|langganan|kos|kost|kontrakan|token|pln|pdam|indihome|kuota|bpjs)\b/.test(s))return 'Bills';
+  if(/\b(obat|dokter|apotek|kesehatan|klinik|vitamin)\b/.test(s))return 'Health';
+  if(/\b(laundry|barber|potong rambut|skincare|gym)\b/.test(s))return 'Personal';
+  if(/\b(belanja|baju|sepatu|sabun|shampoo|barang|indomaret|alfamart|shopee|tokopedia)\b/.test(s))return 'Shopping';
+  return 'Other';
+}
+function bfCat_(desc){
+  const s=String(desc||'').toLowerCase();
+  if(/\b(game|games|nongkrong|kopi|cafe|kafe|bioskop|film|hiburan|controller|stik|topup game|liburan|novel|konser|steam|gofood|grabfood|shopeefood|boba|starbucks|fore|kenangan|netflix|spotify|shopee|tokopedia|gym)\b/.test(s))return 'Wants';
+  if(/\b(makan|sarapan|siang|malam|nasi|bensin|transport|parkir|sabun|listrik|pulsa|air|minum|obat|buku|sekolah|kuliah|fotokopi|internet|wifi|bakso|mie|soto|sate|warteg|galon|ojol|tol|servis|tambal|oli|kos|kost|kontrakan|token|pln|pdam|indihome|kuota|bpjs|laundry|klinik|vitamin)\b/.test(s))return 'Needs';
+  return 'Uncategorized';
+}
+function bfRuleKey_(s){return bfName_(s).replace(/[.,;:!?]+$/,'');}
+/** Aturan kategori & subkategori milik pengguna, dibangun ulang dari ledger.
+ *  Setiap entri: { key, category: 'Needs'|'Wants'|'', subcategory: string, id }. */
+function bfRules_(rows){
+  const canceled=bfCanceledMap_(rows),rules={},byId={};
+  rows.forEach(function(r){byId[r.id]=r;});
+  rows.forEach(function(r){
+    if(r.status==='Undone'||canceled[r.id])return;
+    let rule=null;
+    if(r.kind==='CategoryRule')rule=r.meta;
+    else if(r.kind==='Correction'){
+      const t=byId[String(r.meta.ref)],patch=r.meta.patch||{};
+      if(r.meta.rule)rule=r.meta.rule;
+      else if(t&&t.kind==='Expense'&&t.category==='Uncategorized'&&(patch.category==='Needs'||patch.category==='Wants'))rule={key:t.desc,category:patch.category};
+    }
+    if(!rule||!rule.key)return;
+    const key=bfRuleKey_(rule.key);
+    const cat=(rule.category==='Needs'||rule.category==='Wants')?rule.category:'';
+    const sub=bfClean_(rule.subcategory||'');
+    if(!cat&&!sub){delete rules[key];return;}
+    const prev=rules[key]||{key:key,category:'',subcategory:'',id:r.id};
+    rules[key]={key:key,category:cat||prev.category,subcategory:sub||prev.subcategory,id:r.id};
+  });
+  return rules;
+}
+function bfRuleFor_(rules,desc){
+  const d=bfRuleKey_(desc);let best=null;
+  Object.keys(rules).forEach(function(k){
+    if((d===k||d.indexOf(k+' ')===0)&&(!best||k.length>best.key.length))best=rules[k];
+  });
+  return best;
+}
+function bfShort_(s,n){s=String(s||'');return s.length>n?s.slice(0,n-1)+'…':s;}
+
+/** Natural-language parsing. */
+function bfWhen_(message,baseDate){
+  let s=bfClean_(message),at=bfDate_(baseDate||bfClock_());
+  let m=s.match(/^(?:kemarin)\s+(.+)$/i);
+  if(m){const d=bfDateFromISO_(at);d.setDate(d.getDate()-1);return {text:m[1],date:bfDate_(d)};}
+  m=s.match(/^(\d{4}-\d\d-\d\d)\s+(.+)$/);
+  if(m){const d=bfDateFromISO_(m[1]);return bfDate_(d)===m[1]?{text:m[2],date:m[1]}:null;}
+  m=s.match(/^(\d{1,2})\s+([a-z]+)(?:\s+(\d{4}))?\s+(.+)$/i);
+  if(m&&BF_MONTHS[m[2].toLowerCase()]){
+    const month=BF_MONTHS[m[2].toLowerCase()],day=Number(m[1]);let year=Number(m[3]||at.slice(0,4));
+    let iso=year+'-'+String(month).padStart(2,'0')+'-'+String(day).padStart(2,'0');
+    if(!m[3]&&iso>at){year-=1;iso=year+iso.slice(4);}
+    if(bfDate_(bfDateFromISO_(iso))!==iso)return null;
+    return {text:m[4],date:iso};
+  }
+  return {text:s,date:at};
+}
+function bfSplit_(text){return String(text).split(/\s*[,;]\s+(?=[^,;]+)/).map(function(s){return s.trim();}).filter(Boolean);}
+function bfOverride_(text){
+  const m=String(text).match(/^(.*?)\s*\((needs|wants)\)\s*$/i);
+  return m?{text:m[1].trim(),category:m[2].toLowerCase()==='needs'?'Needs':'Wants'}:{text:String(text).trim(),category:null};
+}
+function bfParse_(sentence,baseDate){
+  let plus=false,input=bfClean_(sentence);
+  if(input.charAt(0)==='+'){plus=true;input=input.slice(1).trim();}
+  const dateObj=bfWhen_(input,baseDate);if(!dateObj)return null;
+  let rest=dateObj.text;
+  if(rest.charAt(0)==='+'){if(plus)return null;plus=true;rest=rest.slice(1).trim();}
+  const account=bfName_(BF.defaultAccount);
+  const ov=bfOverride_(rest);const text=ov.text,at=dateObj.date;
+  const sum='((?:rp\\.?\\s*)?[\\d.,]+\\s*(?:k|rb|ribu|jt|juta)?)';
+  const plusError={type:'error',message:'Awalan + hanya untuk pemasukan. Perintah fund ditulis tanpa +, misalnya: alokasi emergency 50k.'};
+  let m;
+  m=text.match(/^(?:hapus|tutup)\s+fund\s+(.+)$/i);
+  if(m){
+    if(plus||ov.category)return {type:'error',message:'Gunakan format: hapus fund kursi (atau /hapusfund kursi).'};
+    return {type:'fundClose',name:bfName_(m[1])};
+  }
+  m=text.match(new RegExp('^(tarik\\s+)?(?:invest|investasi)\\s+'+sum+'$','i'));
+  if(m){
+    if(plus)return {type:'error',message:'Awalan + hanya untuk pemasukan. Setoran investasi: invest 165k; penarikan: tarik invest 100k.'};
+    if(ov.category)return {type:'error',message:'Investasi bukan Needs/Wants. Tulis tanpa (needs)/(wants), misalnya: invest 165k.'};
+    const amount=bfMoney_(m[2]);
+    return bfPositive_(amount)?{type:m[1]?'investSell':'investBuy',amount:amount,at:at}:null;
+  }
+  if(/^(?:target|alokasi|tabung|tarik)\s+(?:invest|investasi)(?:\s|$)/i.test(text))return {type:'error',message:BF_INVEST_HINT};
+  m=text.match(new RegExp('^target\\s+(.+?)\\s+'+sum+'$','i'));
+  if(m)return plus?plusError:bfAction_('target',m[1],m[2],at,ov.category);
+  m=text.match(new RegExp('^(?:alokasi|tabung)\\s+(.+?)\\s+'+sum+'$','i'));
+  if(m)return plus?plusError:bfAction_('fundAllocate',m[1],m[2],at,ov.category);
+  m=text.match(new RegExp('^tarik\\s+(.+?)\\s+'+sum+'$','i'));
+  if(m)return plus?plusError:bfAction_('fundRelease',m[1],m[2],at,ov.category);
+  m=text.match(new RegExp('^(beli\\s+.+?)\\s+'+sum+'\\s+dari\\s+fund(?:\\s+(.+))?$','i'));
+  if(m&&plus)return plusError;
+  if(m){const amount=bfMoney_(m[2]);const name=bfName_(m[3]||m[1].replace(/^beli\s+/i,''));
+    return bfPositive_(amount)&&bfValidName_(name)?{type:'fundExpense',desc:m[1],name:name,amount:amount,category:ov.category||bfCat_(m[1]),at:at,account:account}:null;}
+  if(/^(pinjem|pinjam|dipinjem|dipinjam)\s/i.test(text))return {type:'error',message:bfLoanHint_()};
+  m=text.match(new RegExp('^(.+?)\\s+'+sum+'$','i'));
+  if(!m)return null;
+  const desc=bfClean_(m[1]),amount=bfMoney_(m[2]);
+  if(!bfPositive_(amount)||!desc||desc.length>120)return null;
+  const hint=bfIntentHint_(desc);
+  if(hint)return {type:'error',message:hint};
+  const amountLike=desc.match(BF_AMOUNT_IN_TEXT);
+  if(amountLike)return {type:'error',message:'Ada angka yang terlihat seperti nominal di deskripsi ("'+amountLike[0].trim()+'"). Kalau ini dua transaksi, pisahkan dengan koma + spasi atau baris baru.'};
+  const kind=plus||/^(gaji|gajian|salary|income|pemasukan|pendapatan|honor|fee|bonus|upah|bayaran)(\b|$)/i.test(desc)?'Income':'Expense';
+  if(kind==='Income'&&ov.category)return null;
+  return {type:'transaction',kind:kind,desc:desc,amount:amount,category:kind==='Income'?'Income':(ov.category||bfCat_(desc)),
+    explicit:!!ov.category,subcategory:kind==='Expense'?bfSub_(desc):'Income',at:at,account:account};
+}
+function bfLoanHint_(){return 'Catat utang/piutang di pesan tersendiri, tanpa tanggal mundur, dan sebutkan nama. Contoh: pinjem 20k dari Andi, bayar utang Andi 10k, Budi balikin 20k.';}
+const BF_INVEST_HINT='Investasi bukan fund dan tidak memakai keterangan. Setoran: invest 165k. Penarikan: tarik invest 100k.';
+function bfIntentHint_(desc){
+  const s=bfName_(desc);
+  if(/^(hapus|tutup)\s+fund$/.test(s))return 'Sebutkan nama fund yang ingin ditutup. Contoh: hapus fund kursi atau /hapusfund kursi.';
+  if(/^(tarik )?(invest|investasi)( |$)/.test(s))return BF_INVEST_HINT;
+  if(/^(tabung|nabung|alokasi|target|tarik)$/.test(s))return 'Sebutkan nama fund. Contoh: alokasi emergency 50k, target hp 1jt, tarik hp 20k.';
+  if(/^(pinjem|pinjam|dipinjem|dipinjam)$/.test(s)||/^bayar (utang|hutang|piutang)(\s|$)/.test(s)||/(^|\s)(balikin|balikin uang|ngembaliin|bayar piutang)$/.test(s))return bfLoanHint_();
+  return '';
+}
+function bfValidName_(s){return !!s&&s.length<=60&&/^[\p{L}\p{N}][\p{L}\p{N} _.-]*$/u.test(s);}
+function bfAction_(type,name,raw,at,override){const n=bfName_(name),a=bfMoney_(raw);return !override&&bfValidName_(n)&&bfPositive_(a)?{type:type,name:n,amount:a,at:at}:null;}
+function bfMoneyInput_(s){const amount=bfMoney_(s);if(amount===null)throw new Error('Nominal tidak valid. Contoh: 25000 atau 25k.');return amount;}
+function bfNewEvents_(input,rows){
+  const parsed=[];
+  String(input).split(/\r?\n/).map(bfClean_).filter(Boolean).forEach(function(line){
+    bfSplit_(line).forEach(function(s){parsed.push(bfParse_(s));});
+  });
+  const failed=parsed.filter(function(x){return x&&x.type==='error';})[0];
+  if(failed)throw new Error(failed.message+' Tidak ada transaksi disimpan.');
+  if(!parsed.length||parsed.some(function(x){return !x;}))throw new Error('Ada format transaksi yang belum dikenali. Ketik /help. Tidak ada transaksi disimpan.');
+  if(parsed.some(function(x){return x.type==='fundClose';}))throw new Error('Penutupan fund harus ditulis di pesan tersendiri, misalnya: hapus fund kursi.');
+  const result=[],rules=bfRules_(rows);
+  parsed.forEach(function(a){
+    const proposed=bfApply_(rows,result);
+    const state=bfAccounts_(proposed),funds=state.funds;
+    if(a.type==='target'){
+      bfAssert_(a.name!=='emergency','Fund emergency selalu ada; tidak perlu dibuat dengan target.');
+      result.push(bfNew_('FundTarget','Target '+a.name,a.amount,{fund:a.name,at:a.at,category:'Fund'}));
+    } else if(a.type==='fundAllocate'){
+      bfAssert_(state.hasOpening,'Masukkan /saldoawal sebelum mengalokasikan dana.');
+      bfAssert_(a.name==='emergency'||(!!funds[a.name]&&!funds[a.name].closed),'Fund belum ada atau sudah ditutup; buat dengan: target '+a.name+' 200k');
+      bfAssert_(state.free>=a.amount,'Saldo bebas tidak cukup: '+bfRp_(state.free));
+      result.push(bfNew_('FundAllocation','Alokasi '+a.name,a.amount,{fund:a.name,at:a.at,category:'Fund'}));
+    } else if(a.type==='fundRelease'){
+      bfAssert_(!!funds[a.name]&&funds[a.name].balance>=a.amount,'Saldo fund tidak cukup. Cek /saldo.');
+      result.push(bfNew_('FundRelease','Tarik '+a.name,a.amount,{fund:a.name,at:a.at,category:'Fund'}));
+    } else if(a.type==='fundExpense'){
+      bfAssert_(!!funds[a.name]&&funds[a.name].balance>=a.amount,'Saldo '+a.name+' tidak cukup.');
+      const rule=bfRuleFor_(rules,a.desc),sub=(rule&&rule.subcategory)||bfSub_(a.desc);
+      result.push(bfNew_('FundExpense',a.desc,a.amount,{fund:a.name,category:a.category,subcategory:sub,account:a.account,at:a.at}));
+    } else if(a.type==='investBuy'){
+      bfAssert_(state.hasOpening,'Masukkan /saldoawal dulu sebelum mencatat setoran investasi.');
+      bfAssert_(state.free>=a.amount,'Uang bebas tidak cukup untuk setoran ini: '+bfRp_(state.free)+'. Dana di Funds tidak dipakai diam-diam.');
+      result.push(bfNew_('InvestmentBuy','Setor investasi',a.amount,{category:'Investment',at:a.at}));
+    } else if(a.type==='investSell'){
+      bfAssert_(state.hasOpening,'Masukkan /saldoawal dulu sebelum mencatat penarikan investasi.');
+      result.push(bfNew_('InvestmentSell','Tarik investasi',a.amount,{category:'Investment',at:a.at}));
+    } else {
+      const meta=a.kind==='Income'?{allocation:bfBudgetParts_(a.amount,bfRatioAt_(proposed,a.at))}:{};
+      let category=a.category,subcategory=a.subcategory;
+      if(a.kind==='Expense'){
+        const rule=bfRuleFor_(rules,a.desc);
+        if(rule){
+          if(!a.explicit&&rule.category){category=rule.category;meta.catRule=rule.key;}
+          if(rule.subcategory){subcategory=rule.subcategory;meta.subRule=rule.key;}
+        }
+      }
+      result.push(bfNew_(a.kind,a.desc,a.amount,{category:category,subcategory:subcategory,account:a.account,at:a.at,meta:meta}));
+    }
+    bfCheckState_(bfApply_(rows,result));
+  });
+  return result;
+}
+
+/** Pending inline action state in ScriptProperties (expires after 10 minutes). */
+function bfPutPending_(payload){
+  const props=PropertiesService.getScriptProperties();
+  const tok=Utilities.getUuid().replace(/-/g,'').slice(0,8);
+  try{
+    const all=props.getProperties(),now=Date.now();
+    Object.keys(all).forEach(function(k){
+      if(k.indexOf('BF_ACT_')===0){
+        const v=bfObject_(all[k]);
+        if(!v.ts||now-Number(v.ts)>15*60*1000)props.deleteProperty(k);
+      }
+    });
+  }catch(_){}
+  props.setProperty('BF_ACT_'+tok,bfJson_(Object.assign({ts:Date.now()},payload)));
+  return tok;
+}
+function bfTakePending_(tok){
+  if(!/^[a-f0-9]{6,16}$/i.test(String(tok||'')))return null;
+  const props=PropertiesService.getScriptProperties(),key='BF_ACT_'+tok;
+  const data=bfObject_(props.getProperty(key));
+  if(!data.ts)return null;
+  if(Date.now()-Number(data.ts)>10*60*1000){props.deleteProperty(key);throw new Error('Tombol ini sudah kedaluwarsa. Ulangi perintahmu.');}
+  props.deleteProperty(key);
+  return data;
+}
+
+/** Sinking fund close action (shared by bot command, natural text, callback, and Mini App). */
+function bfCloseFundAction_(rows,rawName,confirmed){
+  const name=bfName_(rawName);
+  bfAssert_(!!name&&bfValidName_(name),'Sebutkan nama sinking fund yang ingin ditutup. Contoh: /hapusfund kursi.');
+  bfAssert_(name!=='emergency','Fund Emergency tidak bisa ditutup.');
+  const funds=bfFunds_(rows),f=funds[name];
+  bfAssert_(!!f&&!f.closed,'Fund "'+name+'" tidak ditemukan atau sudah ditutup.');
+  if(f.balance===0){
+    const ev=bfNew_('FundClose','Tutup fund '+name,0,{fund:name,category:'Fund'});
+    return bfResult_([ev],rows,'✅ Sinking fund <b>'+bfHtml_(name)+'</b> ditutup. Riwayat transaksi lama tetap tersimpan.');
+  }
+  if(!confirmed){
+    const tok=bfPutPending_({type:'fundClose',name:name});
+    return {text:'Sinking fund <b>'+bfHtml_(name)+'</b> masih memiliki saldo <b>'+bfRp_(f.balance)+'</b>.\nKembalikan sisa dana ke uang bebas lalu tutup fund?',
+      markup:{inline_keyboard:[[{text:'Kembalikan '+bfRp_(f.balance)+' & tutup',callback_data:'a:'+tok+':ok'},{text:'Batal',callback_data:'a:'+tok+':x'}]]}};
+  }
+  const bal=f.balance;
+  const events=[
+    bfNew_('FundRelease','Tarik '+name+' (tutup fund)',bal,{fund:name,category:'Fund'}),
+    bfNew_('FundClose','Tutup fund '+name,0,{fund:name,category:'Fund'})
+  ];
+  return bfResult_(events,rows,'✅ Sinking fund <b>'+bfHtml_(name)+'</b> ditutup dan sisa '+bfRp_(bal)+' dikembalikan ke uang bebas.');
+}
+function bfCloseFundMessage_(input,rows){
+  const m=bfClean_(input).match(/^(?:hapus|tutup)\s+fund(?:\s+(.+))?$/i);
+  if(!m)return null;
+  if(!m[1])throw new Error('Sebutkan nama fund yang ingin ditutup. Contoh: hapus fund kursi.');
+  return bfCloseFundAction_(rows,m[1],false);
+}
+
+/** Target lookup by #ID or description text (no ID required!). */
+function bfResolveTarget_(rows,query,mode){
+  const effective=bfIndex_(rows).effective;
+  const candidates=mode==='expense'
+    ?effective.filter(function(r){return r.kind==='Expense'||r.kind==='FundExpense';})
+    :effective.filter(function(r){return BF_CANCELABLE.indexOf(r.kind)>=0;});
+  const q=bfClean_(query||'').replace(/^#/,'');
+  if(!q){
+    bfAssert_(mode==='expense','Sebutkan nama atau ID transaksi. Contoh: /batal nasi goreng atau /batal 521424960.');
+    const last=candidates.slice(-1)[0];
+    bfAssert_(!!last,'Belum ada pengeluaran yang bisa dikoreksi.');
+    return {target:last};
+  }
+  if(/^\d+(?::\d+)?$/.test(q)){
+    const found=candidates.filter(function(r){return r.id===q;})[0];
+    if(found)return {target:found};
+    if(mode==='expense'&&effective.some(function(r){return r.id===q;}))
+      throw new Error('#'+q+' bukan pengeluaran. Untuk transaksi lain: /batal '+q+' lalu catat ulang.');
+    throw new Error((mode==='expense'?'Pengeluaran #':'Transaksi #')+q+' tidak ditemukan. Lihat /riwayat.');
+  }
+  const nq=bfName_(q),rev=candidates.slice().reverse();
+  const sub=rev.filter(function(r){return bfName_(r.desc).indexOf(nq)>=0;});
+  bfAssert_(sub.length>0,'Tidak ada transaksi yang cocok dengan "'+q+'". Cek /riwayat.');
+  const exact=sub.filter(function(r){return bfName_(r.desc)===nq;});
+  const matches=exact.length?exact:sub;
+  if(matches.length===1)return {target:matches[0]};
+  return {multiple:matches.slice(0,5)};
+}
+function bfPendingPick_(matches,actionSpec){
+  const tok=bfPutPending_({type:'pick',action:actionSpec});
+  const rows=matches.map(function(r){
+    const d=Number(r.at.slice(8,10))+' '+bfLabel_(r.at).split(' ')[0];
+    return [{text:d+' · '+bfShort_(r.desc,22)+' · '+bfRp_(r.amount),callback_data:'p:'+tok+':'+r.id}];
+  });
+  rows.push([{text:'Batal',callback_data:'p:'+tok+':x'}]);
+  return {text:'Ditemukan beberapa transaksi yang cocok. Pilih yang dimaksud:',markup:{inline_keyboard:rows}};
+}
+
+/** Perintah yang dihapus. */
+const BF_REMOVED_COMMANDS={
+  '/review':'Ringkasan bulanan ada di /budget dan tombol Dashboard.',
+  '/ceksaldo':'Pakai /sesuaikan SALDO_ASLI: bot menampilkan selisihnya lalu langsung menyamakan (bisa /undo).',
+  '/pinjaman':'Pakai /hutang.',
+  '/akun':'Multi-akun dihapus; semua saldo dihitung sebagai satu kas.',
+  '/transfer':'Multi-akun dihapus; semua saldo dihitung sebagai satu kas.',
+  '/rutin':'Pengingat rutin dihapus.',
+  '/reset':'Reset dihapus supaya data tidak terhapus tanpa sengaja.'
+};
+function bfCommand_(raw,rows,chatId){
+  const text=bfClean_(raw),cmd=text.split(/\s+/)[0].toLowerCase().split('@')[0];
+  const params=text.includes(' ')?text.slice(text.indexOf(' ')+1).trim():'';
+  const s=bfAccounts_(rows),month=bfMonth_();
+  if(cmd==='/start'||cmd==='/help')return {text:bfHelp_()};
+  if(cmd==='/saldo'||cmd==='/funds')return {text:bfRenderSaldo_(rows)};
+  if(cmd==='/budget')return {text:bfRenderBudget_(rows,/^\d{4}-\d\d$/.test(params)?params:month)};
+  if(cmd==='/riwayat'||cmd==='/recent')return {text:bfRenderRecent_(rows)};
+  if(cmd==='/hutang')return bfLoanCommand_(params,rows,chatId);
+  if(cmd==='/sesuaikan')return bfAdjustCommand_(params,rows);
+  if(cmd==='/saldoawal'){
+    const amount=bfMoneyInput_(params);
+    bfAssert_(!s.hasOpening,'Saldo awal sudah ditetapkan. Kalau saldo tercatat beda dengan saldo asli, kirim /sesuaikan SALDO_ASLI.');
+    const ev=bfNew_('OpeningBalance','Saldo awal',amount,{category:'Balance'});
+    return bfResult_([ev],rows,'✅ Saldo awal '+bfRp_(amount)+' dicatat. Ini bukan income dan tidak menambah budget.');
+  }
+  if(cmd==='/rasio'||cmd==='/setbudget')return bfRatioCommand_(cmd==='/setbudget'?params.replace(/\s+(sekarang|bulan-depan|bulan depan)$/i,''):params,rows);
+  if(cmd==='/closing')return bfClosingCommand_(params,rows);
+  if(cmd==='/hapusfund'||cmd==='/tutupfund')return bfCloseFundAction_(rows,params,false);
+  if(cmd==='/needs'||cmd==='/wants')return bfSetCategoryCommand_(rows,params,cmd==='/needs'?'Needs':'Wants');
+  if(cmd==='/kategori'){
+    const m=params.match(/^(?:(.+?)\s+)?(needs|wants)$/i);
+    bfAssert_(!!m,'Pakai /needs [nama/ID] atau /wants [nama/ID], misalnya /wants kopi.');
+    return bfSetCategoryCommand_(rows,m[1]||'',m[2].toLowerCase()==='needs'?'Needs':'Wants');
+  }
+  if(cmd==='/sub'||cmd==='/subkategori')return bfSubcategoryCommand_(params,rows);
+  if(cmd==='/edit')return bfEditCommand_(params,rows);
+  if(cmd==='/undo')return bfUndoCommand_(rows);
+  if(cmd==='/batal')return bfBatalCommand_(params,rows);
+  if(cmd==='/aturan')return bfRuleCommand_(params,rows);
+  if(cmd==='/defisit')return bfDeficitCommand_(params,rows);
+  if(cmd==='/refund')return bfRefundCommand_(params,rows);
+  if(cmd==='/backup'){const id=backupNow();return {text:'📦 Backup berhasil dibuat di Google Drive. ID backup: <code>'+id+'</code>.'};}
+  if(BF_REMOVED_COMMANDS[cmd])throw new Error(cmd+' sudah dihapus. '+BF_REMOVED_COMMANDS[cmd]);
+  throw new Error('Perintah belum dikenali. Ketik /help.');
+}
+function bfResult_(events,rows,message){bfCheckState_(bfApply_(rows,events));return {events:events,text:message};}
+
+function bfRatioCommand_(p,rows){
+  const cur=bfRatioAt_(rows,bfDate_()),fmt=function(r){return 'Needs '+r[0]+'% · Wants '+r[1]+'% · Saving '+r[2]+'% · Investment '+r[3]+'%';};
+  if(!p)return {text:'◈ <b>RASIO BUDGET</b>\n'+fmt(cur)+'\n\n<i>Ubah: /rasio 50 30 20 atau /rasio 20 20 50 10 (Needs Wants Saving Investment).</i>'};
+  bfAssert_(!/^konfirmasi$/i.test(p),'Konfirmasi sekarang lewat tombol. Kirim /rasio 50 30 20 lalu pilih mulai kapan.');
+  const m=p.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})(?:\s+(\d{1,3}))?$/);
+  bfAssert_(!!m,'Contoh: /rasio 50 30 20 atau /rasio 20 20 50 10 (Needs Wants Saving Investment).');
+  const ratio=[+m[1],+m[2],+m[3],m[4]!==undefined?+m[4]:0],total=ratio.reduce(function(a,b){return a+b;},0);
+  bfAssert_(ratio.every(function(n){return n>=0&&n<=100;})&&total===100,'Total persentase harus 100% (sekarang '+total+'%).');
+  const key=ratio.join('.'),next=bfNextMonth_(bfMonth_());
+  return {text:'✦ <b>RASIO BARU</b>\n'+fmt(ratio)+'\n<i>Sekarang: '+cur.join('/')+'</i>\n\n'+
+      'Berlaku untuk <b>pemasukan baru</b>; pemasukan yang sudah tercatat tidak berubah. Mulai kapan?',
+    markup:{inline_keyboard:[[{text:'Mulai bulan ini',callback_data:'r:'+key+':now'},{text:'Mulai '+bfLabel_(next),callback_data:'r:'+key+':next'}],
+      [{text:'Batal',callback_data:'r:x'}]]}};
+}
+function bfRatioButton_(rows,r,msg){
+  const ratio=[+r[1],+r[2],+r[3],+r[4]],label=ratio.join('/');
+  bfAssert_(ratio.every(function(n){return n>=0&&n<=100;})&&ratio.reduce(function(a,b){return a+b;},0)===100,'Rasio tidak valid.');
+  const sent=Number(msg&&msg.date)*1000;
+  bfAssert_(sent>0&&bfNow_().getTime()-sent<=10*60*1000,'Tombol ini sudah kedaluwarsa. Kirim /rasio lagi.');
+  const today=bfDate_(bfNow_()),effective=r[5]==='now'?today:bfNextMonth_(today.slice(0,7))+'-01';
+  const ev=bfNew_('BudgetRule','Rasio '+label,0,{meta:{ratio:ratio,effective:effective}});
+  return {events:[ev],label:'✓ Rasio '+label+' · mulai '+effective,
+    toast:'✅ Rasio '+label+' berlaku untuk pemasukan mulai '+effective+'. Riwayat tidak berubah.'};
+}
+function bfAdjustCommand_(p,rows){
+  const m=String(p||'').match(/^((?:rp\.?\s*)?[\d.,]+\s*(?:k|rb|ribu|jt|juta)?)(?:\s+(?:alasan\s+)?(.+))?$/i);
+  bfAssert_(!!m,'Contoh: /sesuaikan 1.500.000 atau /sesuaikan 1.500.000 biaya admin. Isi dengan total saldo asli.');
+  const amount=bfMoneyInput_(m[1]),s=bfAccounts_(rows),reason=bfClean_(m[2]||'')||'koreksi saldo';
+  bfAssert_(s.hasOpening,'Belum ada saldo awal. Mulai dengan /saldoawal '+bfNum_(amount)+'.');
+  bfAssert_(reason.length<=80,'Alasan maksimal 80 karakter.');
+  const diff=amount-s.total;
+  if(diff===0)return {text:'✅ Saldo sudah cocok: '+bfRp_(s.total)+'. Tidak ada yang diubah.'};
+  bfAssert_(amount>=s.reserved,'Saldo asli '+bfRp_(amount)+' lebih kecil dari total Funds '+bfRp_(s.reserved)+
+    '. Tarik dulu dana fund yang sudah terpakai (misalnya: tarik emergency 50k).');
+  const ev=bfNew_('BalanceAdjustment','Penyesuaian: '+reason,diff,{account:bfName_(BF.defaultAccount),category:'Balance',meta:{reason:reason,target:amount}});
+  return bfResult_([ev],rows,'◈ <b>PENYESUAIAN SALDO</b>\nTercatat: '+bfRp_(s.total)+'\nSaldo asli: <b>'+bfRp_(amount)+'</b>\n'+
+    'Selisih <b>'+(diff>0?'+':'')+bfRp_(diff)+'</b> dicatat sebagai penyesuaian ('+bfHtml_(reason)+').\n<i>Bukan income/expense. Salah ketik? /undo</i>');
+}
+
+function bfSetCategoryTarget_(rows,original,category){
+  const label=bfHtml_(bfShort_(original.desc,40))+' ('+bfRp_(original.amount)+')';
+  if(original.category===category)return {events:[],text:label+' sudah '+category+'. Tidak ada yang diubah.'};
+  const out=bfCorrect_(original,{category:category},rows);
+  out.text='✅ '+label+' → <b>'+category+'</b>.'+bfRuleNote_(rows,original,category);
+  return out;
+}
+function bfSetCategoryCommand_(rows,query,category){
+  const res=bfResolveTarget_(rows,query,'expense');
+  if(res.multiple)return bfPendingPick_(res.multiple,{cmd:'cat',category:category});
+  return bfSetCategoryTarget_(rows,res.target,category);
+}
+function bfRuleNote_(rows,target,category){
+  const raw=rows.filter(function(r){return r.id===target.id;})[0];
+  return raw&&raw.kind==='Expense'&&raw.category==='Uncategorized'?
+    '\nAturan "'+bfHtml_(bfRuleKey_(target.desc))+'" → '+category+' ikut disimpan untuk transaksi berikutnya (lihat /aturan).':'';
+}
+
+function bfCanonicalSub_(raw){
+  const n=bfName_(raw);
+  for(let i=0;i<BF.subcategories.length;i++){if(BF.subcategories[i].toLowerCase()===n)return BF.subcategories[i];}
+  return null;
+}
+function bfSubTarget_(rows,target,name){
+  const patch={subcategory:name};
+  const rule=target.kind==='Expense'?{key:bfRuleKey_(target.desc),subcategory:name}:null;
+  const out=bfCorrect_(target,patch,rows,rule);
+  out.text='✅ '+bfHtml_(bfShort_(target.desc,40))+' ('+bfRp_(target.amount)+') → subkategori <b>'+bfHtml_(name)+'</b>.'+
+    (rule?'\nAturan subkategori untuk "'+bfHtml_(rule.key)+'" ikut disimpan.':'');
+  return out;
+}
+function bfSubcategoryCommand_(p,rows){
+  const raw=bfClean_(p);
+  bfAssert_(!!raw,'Contoh: /sub Food & Drink (expense terakhir), /sub kopi Bills, atau /sub 521424960 Education.');
+  let query='',subRaw='';
+  const idMatch=raw.match(/^#?(\d+(?::\d+)?)\s+(.+)$/);
+  if(idMatch){query=idMatch[1];subRaw=idMatch[2];}
+  else {
+    const exactKnown=bfCanonicalSub_(raw);
+    if(exactKnown){subRaw=exactKnown;}
+    else {
+      const sortedSubs=BF.subcategories.slice().sort(function(a,b){return b.length-a.length;});
+      let matchedKnown=null;
+      for(let i=0;i<sortedSubs.length;i++){
+        const sc=sortedSubs[i],suf=' '+sc.toLowerCase();
+        if(raw.toLowerCase().endsWith(suf)&&raw.length>suf.length){
+          query=raw.slice(0,raw.length-suf.length).trim();
+          matchedKnown=sc;break;
+        }
+      }
+      if(matchedKnown){subRaw=matchedKnown;}
+      else if(!/\s/.test(raw)){subRaw=raw;}
+      else throw new Error('Untuk menyebut nama transaksi, akhiri dengan subkategori standar ('+BF.subcategories.join(', ')+'). Contoh: /sub kopi Food & Drink.');
+    }
+  }
+  const subName=bfCanonicalSub_(subRaw)||bfClean_(subRaw);
+  bfAssert_(/^[\p{L}\p{N} &_.-]{2,50}$/u.test(subName),'Nama subkategori tidak valid (2-50 karakter).');
+  const res=bfResolveTarget_(rows,query,'expense');
+  if(res.multiple)return bfPendingPick_(res.multiple,{cmd:'sub',subcategory:subName});
+  return bfSubTarget_(rows,res.target,subName);
+}
+
+function bfEditTarget_(rows,target,amount,category){
+  const refunded=bfIndex_(rows).effective.filter(function(r){return r.kind==='Refund'&&String(r.meta.ref)===target.id;}).reduce(function(n,r){return n+r.amount;},0);
+  bfAssert_(amount>=refunded,'Nominal baru lebih kecil dari total refund transaksi ini ('+bfRp_(refunded)+').');
+  const patch={amount:amount};
+  if(category)patch.category=category;
+  bfAssert_(amount!==target.amount||(category&&category!==target.category),bfShort_(target.desc,30)+' sudah '+bfRp_(amount)+(category?' · '+category:'')+'. Tidak ada yang diubah.');
+  const out=bfCorrect_(target,patch,rows);
+  out.text='✅ '+bfHtml_(bfShort_(target.desc,40))+': '+bfRp_(target.amount)+' → <b>'+bfRp_(amount)+'</b>'+
+    (category?' · '+category:'')+'.'+(category?bfRuleNote_(rows,target,category):'');
+  return out;
+}
+function bfEditCommand_(p,rows){
+  const m=String(p||'').match(/^(?:(.+?)\s+)?((?:rp\.?\s*)?[\d.,]+\s*(?:k|rb|ribu|jt|juta)?)(?:\s+(needs|wants))?$/i);
+  bfAssert_(!!m,'Contoh: /edit kopi 15k, /edit kopi 15k wants, atau /edit 15k (expense terakhir).');
+  const query=bfClean_(m[1]||''),lone=m[2].trim();
+  const looksId=/^\d+$/.test(lone)&&(lone.length>=9||rows.some(function(r){return r.id===lone;}));
+  bfAssert_(!!query||!looksId,'Sepertinya '+lone+' adalah ID. Tulis nominal barunya: /edit '+lone+' 15k. Untuk ganti kategori saja: /needs '+lone+' atau /wants '+lone+'.');
+  const amount=bfMoneyInput_(m[2]);bfAssert_(bfPositive_(amount),'Nominal harus lebih dari 0.');
+  const category=m[3]?(m[3].toLowerCase()==='needs'?'Needs':'Wants'):null;
+  const res=bfResolveTarget_(rows,query,'expense');
+  if(res.multiple)return bfPendingPick_(res.multiple,{cmd:'edit',amount:amount,category:category});
+  return bfEditTarget_(rows,res.target,amount,category);
+}
+function bfCorrect_(target,patch,rows,rule){
+  const meta={ref:target.id,patch:patch};
+  if(rule)meta.rule=rule;
+  const ev=bfNew_('Correction','Koreksi #'+target.id,0,{meta:meta});
+  return bfResult_([ev],rows,'✅ Transaksi #'+target.id+' dikoreksi. Perhitungan saldo, fund, dan budget diperbarui.');
+}
+
+const BF_CANCELABLE=['Income','Expense','FundExpense','FundAllocation','FundRelease','FundTarget','FundClose','Correction','Refund',
+  'Transfer','InvestmentBuy','InvestmentSell','Sweep','LoanBorrow','LoanLend','LoanRepay','LoanCollect','LoanDue','BalanceAdjustment','CategoryRule','CarryForgive'];
+function bfDescribe_(r){
+  if(r.kind==='Correction')return 'koreksi untuk #'+bfHtml_(String(r.meta.ref))+(r.meta.rule&&r.meta.rule.key?' beserta aturan "'+bfHtml_(r.meta.rule.key)+'"':'');
+  return bfHtml_(r.desc)+(r.amount?' ('+bfRp_(r.amount)+')':'');
+}
+const BF_NOT_CANCELABLE={
+  OpeningBalance:['saldo awal','Untuk mengoreksi saldo, kirim /sesuaikan SALDO_ASLI.'],
+  BudgetRule:['perubahan rasio budget','Untuk mengubah rasio, kirim /rasio lagi.'],
+  AccountCreate:['pembuatan akun (fitur lama)',''],
+  Reminder:['pengingat rutin (fitur lama)',''],
+  ReminderDelete:['penghapusan pengingat (fitur lama)',''],
+  Cancel:['pembatalan','Kalau pembatalannya keliru, catat ulang transaksinya.'],
+  Action:['catatan lama (hanya keterangan, tidak memengaruhi saldo)','']
+};
+function bfCanceledMap_(rows){
+  const canceled={};
+  rows.forEach(function(r){if(r.kind==='Cancel'&&r.status!=='Undone')canceled[String(r.meta.ref)]=true;});
+  return canceled;
+}
+function bfNotCancelable_(r){
+  const info=BF_NOT_CANCELABLE[r.kind]||['aksi '+r.kind,''];
+  const label=r.kind==='Cancel'?'pembatalan lewat '+(r.meta.via==='batal'?'/batal':'/undo'):info[0];
+  return {label:label,hint:info[1]};
+}
+function bfLastAction_(rows){
+  const canceled=bfCanceledMap_(rows);
+  for(let i=rows.length-1;i>=0;i--){
+    const r=rows[i];
+    if(r.status==='Undone'||canceled[r.id]||r.kind==='Action')continue;
+    if(r.kind==='Cancel'&&r.meta.via!=='batal')continue;
+    if(r.kind==='Sweep'&&r.meta.auto)continue;
+    return r;
+  }
+  return null;
+}
+function bfUndoCommand_(rows){
+  const last=bfLastAction_(rows);
+  bfAssert_(!!last,'Tidak ada transaksi yang bisa dibatalkan.');
+  if(BF_CANCELABLE.indexOf(last.kind)<0){
+    const info=bfNotCancelable_(last);
+    throw new Error('Aksi terakhir ('+info.label+') tidak bisa dibatalkan dengan /undo. '+(info.hint?info.hint+' ':'')+
+      'Untuk membatalkan transaksi tertentu: /batal <nama atau ID>.');
+  }
+  const ev=bfNew_('Cancel','Undo #'+last.id,0,{meta:{ref:last.id}});
+  return bfResult_([ev],rows,'↩️ Dibatalkan: '+bfDescribe_(last)+'. Catatan historis tidak dihapus.');
+}
+function bfRuleCommand_(p,rows){
+  const rules=bfRules_(rows),keys=Object.keys(rules).sort();
+  if(!p||/^list$/i.test(p))return {text:'◈ <b>ATURAN KATEGORI</b>\n'+
+    (keys.length?keys.map(function(k){
+      const r=rules[k],parts=[r.category?('<b>'+r.category+'</b>'):'',r.subcategory?bfHtml_(r.subcategory):''].filter(Boolean);
+      return '• '+bfHtml_(k)+' → '+parts.join(' · ');
+    }).join('\n'):'Belum ada aturan.')+
+    '\n\n<i>Dicocokkan dari awal deskripsi dan hanya berlaku untuk transaksi baru.</i>\n'+
+    '<code>/aturan tambal ban needs</code> · <code>/aturan hapus tambal ban</code>'};
+  let m=p.match(/^hapus\s+(.+)$/i);
+  if(m){
+    const key=bfRuleKey_(m[1]);bfAssert_(!!rules[key],'Aturan "'+key+'" tidak ada. Lihat /aturan.');
+    return bfResult_([bfNew_('CategoryRule','Hapus aturan: '+key,0,{meta:{key:key,category:'',subcategory:''}})],rows,
+      '🗑️ Aturan "'+bfHtml_(key)+'" dihapus. Transaksi lama tidak berubah.');
+  }
+  m=p.match(/^(.+?)\s+(needs|wants)$/i);
+  bfAssert_(!!m,'Contoh: /aturan, /aturan tambal ban needs, atau /aturan hapus tambal ban.');
+  const key=bfRuleKey_(m[1]),category=m[2].toLowerCase()==='needs'?'Needs':'Wants';
+  bfAssert_(bfValidName_(key)&&!BF_AMOUNT_IN_TEXT.test(key),'Kata kunci tidak valid. Pakai awal deskripsi tanpa nominal, misalnya: tambal ban.');
+  return bfResult_([bfNew_('CategoryRule','Aturan: '+key+' → '+category,0,{meta:{key:key,category:category}})],rows,
+    '✅ Aturan disimpan: deskripsi berawalan "'+bfHtml_(key)+'" → <b>'+category+'</b>. Berlaku untuk transaksi baru.');
+}
+function bfCategoryKeyboard_(events,updateId){
+  const rows=[];
+  events.forEach(function(e,i){
+    if(e.kind!=='Expense'||e.category!=='Uncategorized'||rows.length>=5)return;
+    const id=bfEntryId_(updateId,i,events.length),label=events.length>1?bfShort_(e.desc,18)+' · ':'';
+    rows.push([{text:label+'Needs',callback_data:'k:'+id+':n'},{text:label+'Wants',callback_data:'k:'+id+':w'}]);
+  });
+  return rows.length?{inline_keyboard:rows}:null;
+}
+function bfCategoryButton_(rows,txId,category){
+  const target=bfIndex_(rows).effective.filter(function(r){return r.id===txId&&r.kind==='Expense';})[0];
+  bfAssert_(!!target,'Transaksi #'+txId+' sudah dibatalkan atau tidak ditemukan.');
+  const key=bfRuleKey_(target.desc),rule=bfRules_(rows)[key],label='✓ '+bfShort_(target.desc,22)+' → '+category;
+  if(target.category===category&&rule&&rule.category===category)return {events:[],toast:'Sudah '+category+'.',label:label};
+  const ev=bfNew_('Correction','Koreksi #'+target.id,0,{meta:{ref:target.id,patch:{category:category},rule:{key:key,category:category}}});
+  return {events:[ev],label:label,
+    toast:'✅ '+bfShort_(target.desc,40)+' → '+category+'. Berikutnya "'+bfShort_(key,30)+'" otomatis '+category+'.'};
+}
+function bfMarkKeyboard_(markup,txId,label){
+  const prefix='k:'+txId+':',rows=(markup&&markup.inline_keyboard)||[];
+  const done=[{text:label,callback_data:'k:ok'}];
+  const out=rows.map(function(row){
+    return row.some(function(b){return String(b.callback_data||'').indexOf(prefix)===0;})?done:row;
+  });
+  return {inline_keyboard:out.length?out:[done]};
+}
+
+function bfExecutePick_(rows,action,txId){
+  if(action.cmd==='batal')return bfBatalById_(rows,txId);
+  const target=bfIndex_(rows).effective.filter(function(r){return r.id===txId&&(r.kind==='Expense'||r.kind==='FundExpense');})[0];
+  bfAssert_(!!target,'Transaksi #'+txId+' tidak ditemukan atau sudah dibatalkan.');
+  if(action.cmd==='cat')return bfSetCategoryTarget_(rows,target,action.category);
+  if(action.cmd==='sub')return bfSubTarget_(rows,target,action.subcategory);
+  if(action.cmd==='edit')return bfEditTarget_(rows,target,action.amount,action.category||null);
+  throw new Error('Aksi pilihan tidak dikenali.');
+}
+
+/** callback_query handler: k: (category), r: (ratio), a: (fundClose confirm), p: (multi-match picker). */
+function bfCallbackQuery_(payload){
+  const cq=payload.callback_query||{},allowed=bfProp_('ALLOWED_CHAT_ID',true),msg=cq.message;
+  const from=String(cq.from&&cq.from.id||''),chatId=msg&&msg.chat?String(msg.chat.id):from;
+  if(from!==allowed||chatId!==allowed||(msg&&msg.chat&&msg.chat.type&&msg.chat.type!=='private'))return;
+  const answer=function(text,alert){
+    try{bfTelegram_('answerCallbackQuery',{callback_query_id:String(cq.id),text:String(text).slice(0,190),show_alert:!!alert});}
+    catch(e){console.error('answerCallbackQuery: '+bfRedact_(e&&e.message||e));}
+  };
+  const edit=function(markup){
+    if(!msg||!msg.message_id)return;
+    try{bfTelegram_('editMessageReplyMarkup',{chat_id:chatId,message_id:msg.message_id,reply_markup:markup});}
+    catch(e){console.error('Edit tombol: '+bfRedact_(e&&e.message||e));}
+  };
+  const id=String(payload.update_id),data=String(cq.data||'');
+  if(data==='k:ok'||data==='r:ok'||data==='a:ok'||data==='p:ok'){answer('Sudah diproses.');return;}
+  if(data==='r:x'){answer('Dibatalkan. Rasio tidak berubah.');edit({inline_keyboard:[[{text:'✕ Dibatalkan',callback_data:'r:ok'}]]});return;}
+  const k=data.match(/^k:(\d+(?::\d+)?):(n|w)$/);
+  const r=data.match(/^r:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(now|next)$/);
+  const a=data.match(/^a:([a-f0-9]+):(ok|x)$/i);
+  const p=data.match(/^p:([a-f0-9]+):(\d+(?::\d+)?|x)$/i);
+  if(!/^\d+$/.test(id)||(!k&&!r&&!a&&!p)){answer('Tombol tidak dikenali.',true);return;}
+  let result=null,error=null,cancelled=false;
+  const lock=LockService.getScriptLock();lock.waitLock(25000);
+  try{
+    const rows=bfAll_();
+    if(bfAlready_(rows,id))return;
+    if(k)result=bfCategoryButton_(rows,k[1],k[2]==='n'?'Needs':'Wants');
+    else if(r)result=bfRatioButton_(rows,r,msg);
+    else if(a){
+      const pend=bfTakePending_(a[1]);
+      if(a[2]==='x'){cancelled=true;result={events:[],toast:'Dibatalkan.',label:'✕ Dibatalkan'};}
+      else {
+        bfAssert_(!!pend&&pend.type==='fundClose','Konfirmasi sudah kedaluwarsa. Ulangi perintah hapus fund.');
+        result=bfCloseFundAction_(rows,pend.name,true);
+        result.toast='✅ Fund '+pend.name+' ditutup.';result.label='✓ Fund '+pend.name+' ditutup';
+      }
+    } else if(p){
+      const pend=bfTakePending_(p[1]);
+      if(p[2]==='x'){cancelled=true;result={events:[],toast:'Dibatalkan.',label:'✕ Dibatalkan'};}
+      else {
+        bfAssert_(!!pend&&pend.type==='pick','Pilihan sudah kedaluwarsa. Ulangi perintahmu.');
+        result=bfExecutePick_(rows,pend.action,p[2]);
+        result.toast='✅ Berhasil diproses.';result.label='✓ Selesai';
+      }
+    }
+    if(result&&result.events&&result.events.length){bfCheckState_(bfApply_(rows,result.events));bfAppend_(result.events,id);}
+  }catch(err){error=err;}
+  finally{lock.releaseLock();}
+  if(error){answer(bfRedact_(error&&error.message||String(error)),true);return;}
+  answer(result.toast||'Selesai.');
+  if(k)edit(bfMarkKeyboard_(msg&&msg.reply_markup,k[1],result.label));
+  else if(r)edit({inline_keyboard:[[{text:result.label,callback_data:'r:ok'}]]});
+  else if(a){
+    edit({inline_keyboard:[[{text:result.label,callback_data:'a:ok'}]]});
+    if(!cancelled&&result.text)bfSend_(chatId,result.text);
+  } else if(p){
+    edit({inline_keyboard:[[{text:result.label,callback_data:'p:ok'}]]});
+    if(!cancelled&&result.text)bfSend_(chatId,result.text);
+  }
+  if(result&&result.events&&result.events.length){try{const now=bfAll_();bfRefreshDashboard_(now);bfRefreshAnalytics_(now);bfRefreshLoans_(now);}catch(d){console.error('Dashboard refresh: '+bfRedact_(d&&d.stack||d));}}
+}
+
+function bfBatalById_(rows,id){
+  const target=rows.filter(function(r){return r.id===id;}).slice(-1)[0];
+  bfAssert_(!!target,'ID '+id+' tidak ditemukan. Lihat /riwayat.');
+  bfAssert_(target.status!=='Undone'&&!bfCanceledMap_(rows)[id],'#'+id+' sudah dibatalkan sebelumnya.');
+  if(BF_CANCELABLE.indexOf(target.kind)<0){
+    const info=bfNotCancelable_(target);
+    throw new Error('#'+id+' adalah '+info.label+' dan tidak bisa dibatalkan.'+(info.hint?' '+info.hint:''));
+  }
+  const effective=bfIndex_(rows).effective;
+  const children=effective.filter(function(r){
+    return String(r.meta.ref)===id&&['Refund','LoanRepay','LoanCollect','LoanDue'].indexOf(r.kind)>=0;
+  });
+  if(children.length){
+    throw new Error('#'+id+' masih punya '+children.map(function(r){return (r.kind==='Refund'?'refund':r.kind==='LoanDue'?'perubahan tempo':'pembayaran')+' #'+r.id;}).join(', ')+
+      '. Batalkan itu dulu dengan /batal, lalu ulangi.');
+  }
+  const ev=bfNew_('Cancel','Batal #'+id,0,{meta:{ref:id,via:'batal'}});
+  try{bfCheckState_(bfApply_(rows,[ev]));}
+  catch(e){throw new Error('#'+id+' tidak bisa dibatalkan: '+(e&&e.message||e));}
+  const shown=effective.filter(function(r){return r.id===id;})[0]||target;
+  const text=target.kind==='Correction'?'↩️ Koreksi #'+bfHtml_(id)+' dibatalkan. Transaksi #'+bfHtml_(String(target.meta.ref))+' kembali ke data sebelum koreksi itu'+
+      (target.meta.rule&&target.meta.rule.key?', dan aturan "'+bfHtml_(target.meta.rule.key)+'" ikut batal.':'.'):
+    target.kind==='CategoryRule'?'↩️ Dibatalkan: '+bfHtml_(target.desc)+'.':
+    '↩️ Dibatalkan: '+bfHtml_(shown.desc)+' ('+bfRp_(shown.amount)+'), #'+bfHtml_(id)+'. Transaksi sesudahnya tidak berubah; catatan historis tidak dihapus.';
+  return {events:[ev],text:text};
+}
+function bfBatalCommand_(p,rows){
+  const q=bfClean_(p||'');
+  bfAssert_(!!q,'Contoh: /batal nasi goreng atau /batal 521424960 (ID dari /riwayat).');
+  const idMatch=q.match(/^#?(\d+(?::\d+)?)$/);
+  if(idMatch)return bfBatalById_(rows,idMatch[1]);
+  const res=bfResolveTarget_(rows,q,'cancelable');
+  if(res.multiple)return bfPendingPick_(res.multiple,{cmd:'batal'});
+  return bfBatalById_(rows,res.target.id);
+}
+function bfRefundCommand_(p,rows){
+  const m=p.match(/^#?(\d+(?::\d+)?)\s+((?:rp\.?\s*)?[\d.,]+\s*(?:k|rb|ribu|jt|juta)?)$/i);
+  bfAssert_(!!m,'Contoh: /refund 521424960 20k (ID dari /riwayat).');
+  const original=bfResolveTarget_(rows,m[1],'expense').target,amount=bfMoneyInput_(m[2]);
+  const existing=bfIndex_(rows).effective.filter(function(r){return r.kind==='Refund'&&r.meta.ref===original.id;}).reduce(function(n,r){return n+r.amount;},0);
+  bfAssert_(bfPositive_(amount)&&amount+existing<=original.amount,'Refund melebihi nilai transaksi awal.');
+  const ev=bfNew_('Refund','Refund: '+original.desc,amount,{category:original.category,subcategory:original.subcategory,
+    fund:original.fund,account:original.account,meta:{ref:original.id,fundRefund:original.kind==='FundExpense'}});
+  return bfResult_([ev],rows,'✅ Refund '+bfRp_(amount)+' dicatat dan saldo bertambah.');
+}
+
+/* ------------------------------------------------------------------
+ * Tutup buku bulanan: carryover defisit Wants, sapu sisa ke Emergency, struk.
+ * ------------------------------------------------------------------ */
+function bfNextMonth_(m){const y=Number(m.slice(0,4)),n=Number(m.slice(5,7));return n===12?(y+1)+'-01':y+'-'+String(n+1).padStart(2,'0');}
+function bfPrevMonth_(m){const y=Number(m.slice(0,4)),n=Number(m.slice(5,7));return n===1?(y-1)+'-12':y+'-'+String(n-1).padStart(2,'0');}
+function bfMonthName_(m){
+  const names=['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
+  return names[Number(m.slice(5,7))-1]+' '+m.slice(0,4);
+}
+function bfNum_(n){return Math.round(n).toLocaleString('id-ID');}
+function bfMonthArg_(m){return m===bfPrevMonth_(bfMonth_())?'':' '+m;}
+function bfStartMonth_(rowsOrIdx){
+  return bfIndex_(rowsOrIdx).startMonth;
+}
+function bfCarry_(rowsOrIdx,uptoMonth){
+  const idx=bfIndex_(rowsOrIdx),start=idx.startMonth,out={},forgiven={};
+  if(!start)return out;
+  idx.effective.forEach(function(r){if(r.kind==='CarryForgive'&&r.meta.month)forgiven[r.meta.month]=r.id;});
+  let m=start,carryIn=0,guard=0;
+  while(m<=uptoMonth&&guard++<600){
+    const b=bfBudget_(idx,m),plan=b.planned[1],cut=Math.min(carryIn,plan),budget=plan-cut,raw=Math.max(0,b.wants-budget);
+    out[m]={carryIn:carryIn,cut:cut,budget:budget,spent:b.wants,rawDeficit:raw,deficit:forgiven[m]?0:raw,forgiven:!!forgiven[m]};
+    carryIn=out[m].deficit;m=bfNextMonth_(m);
+  }
+  return out;
+}
+function bfBudgetEff_(rowsOrIdx,month){
+  const idx=bfIndex_(rowsOrIdx),b=bfBudget_(idx,month),c=bfCarry_(idx,month)[month];
+  b.wantsCarryIn=c?c.carryIn:0;b.wantsCut=c?c.cut:0;b.wantsBudget=c?c.budget:b.planned[1];b.wantsLeftEff=b.wantsBudget-b.wants;
+  b.wantsDeficit=c?c.deficit:Math.max(0,b.wants-b.planned[1]);b.wantsForgiven=!!(c&&c.forgiven);
+  return b;
+}
+function bfClosing_(rowsOrIdx,month){
+  const idx=bfIndex_(rowsOrIdx),b=bfBudgetEff_(idx,month),s=bfAccounts_(idx);
+  const sweeps=(idx.byMonth[month]||[]).filter(function(r){return r.kind==='Sweep'&&r.meta.month===month;});
+  const swept=sweeps.reduce(function(n,r){return n+r.amount;},0);
+  const needsLeft=b.planned[0]-b.needs,wantsLeft=b.wantsLeftEff,unknown=Math.max(0,b.unknown);
+  const pool=needsLeft+Math.max(0,wantsLeft);
+  const sweep=s.hasOpening?Math.min(Math.max(0,pool-unknown),Math.max(0,s.free+swept)):0;
+  return {month:month,rows:idx.raw,idx:idx,b:b,s:s,sweeps:sweeps,swept:swept,needsLeft:needsLeft,wantsLeft:wantsLeft,unknown:unknown,sweep:sweep};
+}
+function bfSweepEvent_(month,amount,auto){
+  const closingDate=bfDate_(new Date(bfDateFromISO_(month+'-01').getFullYear(),bfDateFromISO_(month+'-01').getMonth()+1,0,12));
+  const meta=auto?{month:month,auto:true}:{month:month};
+  return bfNew_('Sweep','Closing '+month+' → emergency',amount,{category:'Fund',fund:'emergency',at:closingDate,meta:meta});
+}
+function bfRenderClosing_(c,mode){
+  const b=c.b,m=c.month,inc=b.income,pct=function(x){return inc>0?Math.round(x/inc*100)+'%':'—';};
+  const pad=function(v,w){v=String(v);return v.length>=w?v:' '.repeat(w-v.length)+v;};
+  const sign=function(n){return (n>=0?'+':'-')+bfNum_(Math.abs(n));};
+  const row=function(label,jatah,pakai,sisa){return (label+'        ').slice(0,7)+pad(bfNum_(jatah),10)+pad(bfNum_(pakai),10)+pad(sign(sisa),11);};
+  const lines=[];
+  lines.push((mode==='done'?'🧾 <b>CLOSING ':'🧾 <b>PREVIEW CLOSING ')+bfHtml_(bfMonthName_(m).toUpperCase())+'</b>');
+  lines.push('<pre>'+['Pemasukan  '+pad(bfNum_(inc),20),'',
+    '       '+pad('Jatah',10)+pad('Pakai',10)+pad('Sisa',11),
+    row('Needs',b.planned[0],b.needs,c.needsLeft),
+    row('Wants',b.wantsBudget,b.wants,c.wantsLeft)].join('\n')+'</pre>');
+  if(b.wantsCut>0)lines.push('<i>Jatah Wants '+bfRp_(b.planned[1])+' dipotong '+bfRp_(b.wantsCut)+' karena defisit '+bfHtml_(bfMonthName_(bfPrevMonth_(m)))+'.</i>');
+  lines.push('Aktual: Needs '+pct(b.needs)+' · Wants '+pct(b.wants)+(c.unknown?' · belum berkategori '+pct(c.unknown):'')+' dari pemasukan');
+  lines.push('');
+  if(mode==='done')lines.push(c.swept>0?'🛡️ Disapu ke Emergency: <b>'+bfRp_(c.swept)+'</b>':'🛡️ Tidak ada sisa yang disapu.');
+  else lines.push('🛡️ Akan disapu ke Emergency: <b>'+bfRp_(c.sweep)+'</b>'+(c.swept>0?' (sudah tercatat '+bfRp_(c.swept)+')':''));
+  if(c.unknown)lines.push('⚠️ '+bfRp_(c.unknown)+' belum berkategori, jadi mengurangi sapu. Kategorikan lalu kirim <code>/closing'+bfMonthArg_(m)+' ulang</code>.');
+  if(c.needsLeft<0)lines.push('⚠️ Needs lebih '+bfRp_(-c.needsLeft)+': mengurangi sapu, tidak dibawa ke bulan depan.');
+  if(b.wantsForgiven&&c.wantsLeft<0)lines.push('↘️ Wants lebih '+bfRp_(-c.wantsLeft)+', tetapi potongannya sudah dihapus.');
+  else if(b.wantsDeficit>0)lines.push('↘️ Wants lebih '+bfRp_(b.wantsDeficit)+' → jatah Wants '+bfHtml_(bfMonthName_(bfNextMonth_(m)))+' dipotong, maksimal sebesar jatahnya.');
+  lines.push('💰 Saving: rencana '+bfRp_(b.planned[2])+' · dialokasikan '+bfRp_(b.netContrib+(mode==='done'?0:c.sweep-c.swept)));
+  lines.push('📈 Investment: '+bfInvestText_(bfInvestPlan_(c.idx||c.rows),m,b.planned[3]));
+  if(mode==='done')lines.push('\nKas '+bfRp_(c.s.total)+' · uang bebas '+bfRp_(c.s.free));
+  const hints=[],arg=bfMonthArg_(m);
+  if(mode==='done'){
+    if(b.wantsDeficit>0&&!b.wantsForgiven)hints.push('hapus potongan: /defisit hapus'+arg);
+    hints.push('hitung ulang: /closing'+arg+' ulang');
+    if(c.sweeps.length)hints.push('batalkan sapu: /batal '+c.sweeps[c.sweeps.length-1].id);
+    hints.push('ubah rasio: /rasio');
+  } else if(c.sweeps.length)hints.push(c.sweep!==c.swept?'sesuaikan: /closing'+arg+' ulang':'sapu sudah sesuai');
+  else hints.push(m<bfMonth_()?'sapu sekarang: /closing'+arg+' sweep':'disapu otomatis tanggal '+BF.closingDay+' bulan depan');
+  lines.push('<i>'+bfHtml_(hints.join(' · '))+'</i>');
+  return lines.join('\n');
+}
+function bfClosingCommand_(p,rows){
+  const parts=p.split(/\s+/).filter(Boolean),given=parts.filter(function(x){return /^\d{4}-\d\d$/.test(x);})[0];
+  const action=(parts.filter(function(x){return !/^\d{4}-\d\d$/.test(x);})[0]||'').toLowerCase();
+  const month=given||(action?bfPrevMonth_(bfMonth_()):bfMonth_()),arg=bfMonthArg_(month);
+  const c=bfClosing_(rows,month);
+  if(!action)return {text:bfRenderClosing_(c,'preview')};
+  bfAssert_(action==='sweep'||action==='ulang','Gunakan /closing (preview bulan ini), /closing ulang (hitung ulang bulan lalu), atau /closing 2026-10.');
+  bfAssert_(month<bfMonth_(),'Sapu hanya bisa setelah bulan '+month+' selesai. Kirim /closing untuk preview.');
+  bfAssert_(c.s.hasOpening,'Belum ada saldo awal.');
+  if(action==='sweep'){
+    bfAssert_(!c.sweeps.length,'Bulan ini sudah disapu '+bfRp_(c.swept)+'. Untuk menghitung ulang: /closing'+arg+' ulang.');
+    bfAssert_(c.sweep>0,'Tidak ada sisa yang bisa disapu.');
+    return bfResult_([bfSweepEvent_(month,c.sweep)],rows,'✅ Sapu '+bfRp_(c.sweep)+' ke Emergency dicatat. Saldo total tidak berubah.');
+  }
+  const events=c.sweeps.map(function(r){return bfNew_('Cancel','Hitung ulang closing #'+r.id,0,{meta:{ref:r.id,via:'closing'}});});
+  if(c.sweep>0)events.push(bfSweepEvent_(month,c.sweep));
+  bfAssert_(events.length>0,'Belum ada sapu dan tidak ada sisa yang bisa disapu.');
+  bfAssert_(c.sweep!==c.swept,'Sapu '+bfHtml_(bfMonthName_(month))+' sudah sesuai: '+bfRp_(c.swept)+'.');
+  return bfResult_(events,rows,'✅ Sapu '+bfHtml_(bfMonthName_(month))+' dihitung ulang: '+bfRp_(c.swept)+' → '+bfRp_(c.sweep)+'. Saldo total tidak berubah.');
+}
+function bfDeficitCommand_(p,rows){
+  const now=bfMonth_(),carry=bfCarry_(rows,now);
+  const m=String(p||'').match(/^hapus(?:\s+(\d{4}-\d\d))?$/i);
+  if(m){
+    const month=m[1]||bfPrevMonth_(now),c=carry[month];
+    bfAssert_(month<now,'Defisit hanya bisa dihapus untuk bulan yang sudah selesai.');
+    bfAssert_(!!c&&c.rawDeficit>0,'Tidak ada defisit Wants di '+month+'.');
+    bfAssert_(!c.forgiven,'Defisit '+month+' sudah dihapus sebelumnya.');
+    return bfResult_([bfNew_('CarryForgive','Hapus defisit Wants '+month,0,{meta:{month:month}})],rows,
+      '✅ Defisit Wants '+bfHtml_(bfMonthName_(month))+' ('+bfRp_(c.rawDeficit)+') dihapus. Jatah Wants '+bfHtml_(bfMonthName_(bfNextMonth_(month)))+' tidak dipotong lagi.');
+  }
+  bfAssert_(!p,'Gunakan /defisit atau /defisit hapus (bulan lalu).');
+  const cur=carry[now],prev=carry[bfPrevMonth_(now)];
+  const lines=['◈ <b>CARRYOVER WANTS</b>'];
+  if(!cur&&!prev)lines.push('Belum ada data (mulai dihitung sejak bulan saldo awal).');
+  if(prev)lines.push(bfHtml_(bfMonthName_(bfPrevMonth_(now)))+': '+(prev.forgiven?'defisit '+bfRp_(prev.rawDeficit)+' dihapus':prev.deficit>0?'defisit '+bfRp_(prev.deficit):'tidak ada defisit'));
+  if(cur){
+    lines.push(bfHtml_(bfMonthName_(now))+': jatah Wants '+bfRp_(cur.budget+cur.cut)+' − potongan '+bfRp_(cur.cut)+' = <b>'+bfRp_(cur.budget)+'</b>');
+    if(cur.carryIn>cur.cut)lines.push('<i>Sisa potongan '+bfRp_(cur.carryIn-cur.cut)+' baru berlaku kalau ada pemasukan lagi bulan ini.</i>');
+    lines.push('Wants terpakai '+bfRp_(cur.spent)+' · sisa '+bfRp_(cur.budget-cur.spent));
+  }
+  if(prev&&prev.deficit>0)lines.push('\n<i>Hapus potongan: /defisit hapus</i>');
+  return {text:lines.join('\n')};
+}
+function bfAutoClosing_(chat,p){
+  const today=bfDate_(),day=Number(today.slice(8,10)),month=bfPrevMonth_(today.slice(0,7)),key='BF_CLOSING_SENT_'+month;
+  if(day<BF.closingDay||p.getProperty(key))return false;
+  let changed=false,text=null;
+  const lock=LockService.getScriptLock();lock.waitLock(25000);
+  try{
+    const rows=bfAll_(),start=bfStartMonth_(rows);
+    if(!start||month<start){p.setProperty(key,'skip');return false;}
+    let c=bfClosing_(rows,month);
+    if(!c.sweeps.length&&c.sweep>0){
+      const events=[bfSweepEvent_(month,c.sweep,true)];
+      bfCheckState_(bfApply_(rows,events));
+      bfAppend_(events,'9'+bfDate_(bfNow_(),'yyyyMMddHHmmss'));
+      changed=true;c=bfClosing_(bfAll_(),month);
+    }
+    text=bfRenderClosing_(c,'done');
+  } finally {lock.releaseLock();}
+  bfSend_(chat,text);
+  p.setProperty(key,new Date().toISOString());
+  return changed;
+}
+function bfLateClosingNote_(rowsAfter,events){
+  const idx=bfIndex_(rowsAfter),now=bfMonth_(),seen={},notes=[];
+  events.forEach(function(e){
+    const m=String(e.at||'').slice(0,7);if(!/^\d{4}-\d\d$/.test(m)||m>=now||seen[m])return;seen[m]=true;
+    const c=bfClosing_(idx,m);
+    if(c.sweeps.length&&c.sweep!==c.swept)notes.push('⚠️ '+bfHtml_(bfMonthName_(m))+' sudah ditutup. Sapunya tercatat '+bfRp_(c.swept)+', seharusnya '+bfRp_(c.sweep)+
+      '. Kirim <code>/closing'+bfMonthArg_(m)+' ulang</code> untuk menyesuaikan.');
+  });
+  return notes.join('\n');
+}
+
+/* ------------------------------------------------------------------
+ * Setoran investasi FIFO.
+ * ------------------------------------------------------------------ */
+function bfInvestPlan_(rowsOrIdx){
+  const idx=bfIndex_(rowsOrIdx),start=idx.startMonth,now=bfMonth_(),months={};
+  let deposited=0,withdrawn=0;
+  if(start)idx.effective.forEach(function(r){
+    if(String(r.at).slice(0,7)<start)return;
+    if(r.kind==='InvestmentBuy')deposited+=r.amount;
+    else if(r.kind==='InvestmentSell')withdrawn+=r.amount;
+  });
+  let pool=deposited,due=0,m=start,guard=0;
+  while(start&&m<=now&&guard++<600){
+    const plan=bfBudget_(idx,m).planned[3],covered=Math.min(plan,pool);
+    pool-=covered;due+=plan-covered;
+    months[m]={plan:plan,covered:covered,due:plan-covered};
+    m=bfNextMonth_(m);
+  }
+  return {months:months,deposited:deposited,withdrawn:withdrawn,due:due,surplus:pool};
+}
+function bfInvestText_(iv,month,plan){
+  const mi=iv.months[month];
+  if(!mi)return 'rencana '+bfRp_(plan)+(plan?' (sebelum saldo awal, tidak dihitung)':'');
+  let t='rencana '+bfRp_(mi.plan)+' · disetor '+bfRp_(mi.covered)+(mi.due>0?' · kurang '+bfRp_(mi.due):mi.plan>0?' ✓':'');
+  if(iv.due-mi.due>0)t+=' (bulan lain kurang '+bfRp_(iv.due-mi.due)+')';
+  if(iv.surplus>0)t+=' · kelebihan '+bfRp_(iv.surplus)+' untuk bulan berikutnya';
+  return t;
+}
+function bfInvestNote_(before,after,events){
+  const a=bfInvestPlan_(before),b=bfInvestPlan_(after),s=bfAccounts_(after),lines=['<b>INVESTMENT</b>'];
+  const covered=Object.keys(b.months).filter(function(m){return b.months[m].covered>((a.months[m]||{}).covered||0);})
+    .map(function(m){return bfMonthName_(m)+' '+bfRp_(b.months[m].covered-((a.months[m]||{}).covered||0));});
+  if(covered.length)lines.push('Menutup rencana: '+covered.join(', '));
+  lines.push(b.due>0?'Belum disetor: '+bfRp_(b.due):'Rencana sampai bulan ini sudah tertutup semua.');
+  if(b.surplus>0)lines.push('Kelebihan '+bfRp_(b.surplus)+' dihitung untuk rencana bulan berikutnya.');
+  lines.push('Kas '+bfRp_(s.total)+' · bebas '+bfRp_(s.free));
+  const sell=events.some(function(e){return e.kind==='InvestmentSell';}),buy=events.some(function(e){return e.kind==='InvestmentBuy';});
+  lines.push('<i>'+(buy?'Setoran bukan pengeluaran: budget Needs/Wants dan sapu tidak berubah.':'')+(buy&&sell?' ':'')+
+    (sell?'Penarikan bukan pemasukan: budget tidak bertambah.':'')+'</i>');
+  return lines.join('\n');
+}
+
+/** Compact Telegram HTML responses. */
+function bfRenderSaldo_(rows){
+  const idx=bfIndex_(rows),stats=bfAllStats_(idx),s=stats.account;
+  if(!s.hasOpening)return '◈ <b>SALDO</b>\nBelum ada saldo awal. Ketik <code>/saldoawal 1500000</code>.';
+  const funds=bfVisibleFunds_(s.funds).map(function(f){
+    return '   '+(f.name==='emergency'?'🛡️ Emergency':'🎯 '+bfHtml_(f.name))+' '+bfRp_(f.balance)+(f.target===null?'':' / '+bfRp_(f.target)+' · '+bfBar_(f.balance,f.target).split(' ').pop());});
+  const iv=bfInvestPlan_(idx);
+  return '◈ <b>SALDO</b>\n\n<b>'+bfRp_(s.total)+'</b> · total uang likuid\n'+
+    '💵 Bebas: '+bfRp_(s.free)+'\n'+
+    '🗂️ Di Funds: '+bfRp_(s.reserved)+(funds.length?'\n'+funds.join('\n'):'')+'\n'+
+    (iv.due>0?'📈 Investment belum disetor: '+bfRp_(iv.due)+' <i>(masih di uang bebas)</i>\n':'')+
+    '━━━━━━━━━━━━\n'+
+    '🤝 Piutang '+bfRp_(stats.loans.receivable)+' · Utang '+bfRp_(stats.loans.payable);
+}
+function bfRenderBudget_(rows,month){
+  const idx=bfIndex_(rows),b=bfBudgetEff_(idx,month),contrib=b.netContrib;
+  const warning=contrib>b.savingLimit?'⚠️ Saving allocation melebihi rencana '+bfRp_(contrib-b.savingLimit):'Sisa rencana Saving: '+bfRp_(Math.max(0,b.savingLimit-contrib));
+  const cutNote=b.wantsCarryIn>0?'\n<i>Jatah '+bfRp_(b.planned[1])+' − potongan defisit '+bfRp_(b.wantsCut)+
+    (b.wantsCarryIn>b.wantsCut?' (sisa '+bfRp_(b.wantsCarryIn-b.wantsCut)+' menunggu pemasukan)':'')+'. Lihat /defisit.</i>':'';
+  return '◈ <b>BUDGET BULANAN</b>\n<i>'+bfHtml_(bfLabel_(month))+'</i>\nPemasukan: <b>'+bfRp_(b.income)+'</b>\n\n'+
+    '🔵 <b>Needs</b>\n'+bfBar_(b.needs,b.planned[0])+'\n'+bfRp_(b.needs)+' / '+bfRp_(b.planned[0])+ '\nSisa '+bfRp_(b.needsLeft)+'\n\n'+
+    '🟣 <b>Wants</b>\n'+bfBar_(b.wants,b.wantsBudget)+'\n'+bfRp_(b.wants)+' / '+bfRp_(b.wantsBudget)+'\nSisa '+bfRp_(b.wantsLeftEff)+cutNote+'\n\n'+
+    '<b>SAVING</b>\nRencana '+bfRp_(b.planned[2])+' · Alokasi dana '+bfRp_(contrib)+'\n'+warning+'\n\n'+
+    '📈 <b>INVESTMENT</b>\n'+bfInvestText_(bfInvestPlan_(idx),month,b.planned[3]).replace(/^r/,'R')+'\n'+
+    (b.unknown?'\n⚠️ Uncategorized: '+bfRp_(b.unknown):'');
+}
+function bfKindLabel_(r){
+  switch(r.kind){
+    case 'Income':return 'Pemasukan';
+    case 'Expense':return r.category==='Uncategorized'?'belum berkategori':r.category;
+    case 'FundExpense':return 'dari fund '+r.fund;
+    case 'Refund':return 'refund';
+    case 'FundAllocation':return 'alokasi ke fund';
+    case 'FundRelease':return 'tarik dari fund';
+    case 'FundClose':return 'tutup fund';
+    case 'Sweep':return 'sapu ke Emergency';
+    case 'InvestmentBuy':return 'setor investasi';
+    case 'InvestmentSell':return 'tarik investasi';
+    case 'LoanBorrow':return 'utang masuk';
+    case 'LoanLend':return 'piutang keluar';
+    case 'LoanRepay':return 'bayar utang';
+    case 'LoanCollect':return 'piutang kembali';
+    case 'BalanceAdjustment':return 'penyesuaian saldo';
+    case 'Transfer':return 'transfer (lama)';
+    default:return r.kind;
+  }
+}
+function bfRenderRecent_(rows){
+  const wanted=['Income','Expense','FundExpense','FundAllocation','FundRelease','Refund','InvestmentBuy','InvestmentSell','Transfer','LoanBorrow','LoanLend','LoanRepay','LoanCollect','BalanceAdjustment','Sweep'];
+  const out=['Expense','FundExpense','InvestmentBuy','LoanLend','LoanRepay'],into=['Income','Refund','InvestmentSell','LoanBorrow','LoanCollect'];
+  const last=bfIndex_(rows).effective.filter(function(r){return wanted.includes(r.kind);}).slice(-10).reverse();
+  return '◈ <b>RIWAYAT</b>\n\n'+(last.length?last.map(function(r){
+    const sign=out.includes(r.kind)?'−':into.includes(r.kind)?'+':r.kind==='BalanceAdjustment'?(r.amount<0?'−':'+'):'';
+    const icon=out.includes(r.kind)?'↘️':into.includes(r.kind)?'↗️':'↔️';
+    return icon+' <b>'+bfHtml_(bfShort_(r.desc,40))+'</b> · '+sign+bfRp_(Math.abs(r.amount))+
+      '\n    '+Number(r.at.slice(8,10))+' '+bfLabel_(r.at).split(' ')[0]+' · '+bfHtml_(bfKindLabel_(r))+' · <code>'+bfHtml_(r.id)+'</code>';
+  }).join('\n'):'Belum ada transaksi.')+
+    '\n\n<i>Koreksi tanpa hafal ID: /edit kopi 15k · /wants kopi · /batal kopi</i>';
+}
+function bfHelp_(){return '<b>✦ ARCA v'+BF.version+'</b>\n\n'+
+  '<b>CATAT</b> <i>(cukup ketik)</i>\n<code>makan 15k</code> · <code>kopi 20k (wants)</code>\n<code>kemarin bensin 30k</code> · <code>25 okt parkir 2k</code>\n<code>makan 15k, parkir 2k</code> <i>(atau satu per baris)</i>\n'+
+  '<code>gajian 900k</code> · <code>+jual sepatu 200k</code>\n<code>invest 165k</code> · <code>tarik invest 100k</code>\n'+
+  '<code>alokasi emergency 50k</code> · <code>target kursi 1jt</code>\n<code>tarik kursi 20k</code> · <code>beli kursi 1jt dari fund</code>\n<code>hapus fund kursi</code>\n'+
+  '<code>pinjem 20k dari Andi</code> · <code>dipinjem 50k sama Budi</code>\n<code>bayar utang Andi 10k</code> · <code>Budi balikin 20k</code>\n\n'+
+  '<b>CEK</b>\n/saldo · /budget · /riwayat · tombol <b>Dashboard</b>\n\n'+
+  '<b>KOREKSI</b> <i>(pakai nama atau ID, kosong = terakhir)</i>\n<code>/undo</code> · /batal kopi\n<code>/needs</code> · <code>/wants</code> [nama/ID]\n/edit [nama/ID] 15k · /sub [nama/ID] Food &amp; Drink\n/refund ID 10k · /hapusfund nama\n/sesuaikan 1.500.000\n\n'+
+  '<b>LAINNYA</b>\n/hutang · /hutang lunas Andi · /hutang tempo Andi 25 nov\n/aturan · /rasio 50 30 20\n/closing · /closing ulang · /defisit · /defisit hapus\n/saldoawal · <code>/backup</code>';}
+
+/** Sheet interface. Transactions remains the sole source of truth. */
+function bfPaint_(s,range,bg,fg,size,bold){
+  const r=s.getRange(range);r.setBackground(bg).setFontColor(fg).setFontSize(size||10).setFontWeight(bold?'bold':'normal').setVerticalAlignment('middle');return r;
+}
+function bfMerge_(s,range,value,bg,fg,size,bold){
+  const r=s.getRange(range);r.merge();bfPaint_(s,range,bg,fg,size,bold);
+  s.getRange(range.split(':')[0]).setValue(value||'');return r;
+}
+function bfDashboardSheet_(){
+  const ss=bfSS_();let s=ss.getSheetByName(BF.dashboard);
+  if(s){
+    const h=String(s.getRange('A2').getValue());
+    if(h.indexOf('ARCA')!==0&&h.indexOf('BINBIN FINANCE')!==0&&h.indexOf('PERSONAL FINANCE')!==0)
+      throw new Error('Dashboard sudah ada dan bukan milik Arca. Rename dulu untuk melindungi data.');
+  }
+  if(!s)s=ss.insertSheet(BF.dashboard,0);
+  return s;
+}
+function bfBuildDashboard_(){
+  const s=bfDashboardSheet_(),C=BF.palette;
+  s.getRange('A1:L56').breakApart();s.getRange('A1:L56').clearContent();s.getRange('A1:L56').clearFormat();
+  s.getRange('A1:L56').setBackground(C.light).setFontFamily('Arial').setFontColor(C.navy).setFontSize(10);
+  s.setHiddenGridlines(true);s.setTabColor(C.teal);s.setColumnWidths(1,12,94);s.setRowHeights(1,56,28);s.setFrozenRows(4);
+  s.setRowHeight(1,12);s.setRowHeight(2,40);s.setRowHeight(3,24);s.setRowHeight(4,24);
+  bfMerge_(s,'A2:L3','ARCA   /   PERSONAL OVERVIEW',C.navy,C.white,21,true);
+  bfMerge_(s,'A4:L4','',C.deep,'#D8E7F5',10,false);
+  const cards=[['A6:C6','A7:C8','TOTAL LIQUID',C.teal],['D6:F6','D7:F8','MONTHLY INCOME',C.blue],
+    ['G6:I6','G7:I8','MONTHLY SPENDING',C.red],['J6:L6','J7:L8','NET CASH FLOW',C.purple]];
+  cards.forEach(function(x){bfMerge_(s,x[0],x[2],C.white,C.muted,9,true);bfMerge_(s,x[1],'—',C.white,x[3],18,true);});
+  bfMerge_(s,'A10:L10','01   /   MONTHLY BUDGET',C.navy,C.white,12,true);
+  [['A11:C11','CATEGORY'],['D11:F11','ALLOCATED'],['G11:I11','SPENT'],['J11:L11','REMAINING']].forEach(function(x){bfMerge_(s,x[0],x[1],C.deep,C.white,9,true);});
+  [12,13].forEach(function(n){[['A','C'],['D','F'],['G','I'],['J','L']].forEach(function(x){bfMerge_(s,x[0]+n+':'+x[1]+n,'',C.white,C.navy,11,false);});s.setRowHeight(n,36);});
+  bfMerge_(s,'A14:F14','', '#E8F2FE',C.blue,10,true);bfMerge_(s,'G14:L14','','#F3EDFA',C.purple,10,true);
+  bfMerge_(s,'A16:F16','', '#E7F6F2',C.teal,11,true);bfMerge_(s,'G16:L16','','#F9F2E6',C.gold,11,true);
+  bfMerge_(s,'A17:L17','',C.light,C.muted,9,false);
+  bfMerge_(s,'A19:L19','02   /   SAVINGS & FUNDS',C.navy,C.white,12,true);
+  [['A20:D20','FUND'],['E20:G20','SAVED'],['H20:J20','TARGET'],['K20:L20','PROGRESS']].forEach(function(x){bfMerge_(s,x[0],x[1],C.deep,C.white,9,true);});
+  for(let n=21;n<=28;n++)[['A','D'],['E','G'],['H','J'],['K','L']].forEach(function(x){bfMerge_(s,x[0]+n+':'+x[1]+n,'',n%2?C.white:'#F8FAFD',C.navy,10,false);});
+  bfMerge_(s,'A29:L29','',C.light,C.muted,9,false);
+  bfMerge_(s,'A31:L31','03   /   RECENT ACTIVITY',C.navy,C.white,12,true);
+  [['A32:B32','DATE'],['C32:F32','DESCRIPTION'],['G32:H32','TYPE'],['I32:J32','CATEGORY'],['K32:L32','AMOUNT']].forEach(function(x){bfMerge_(s,x[0],x[1],C.deep,C.white,9,true);});
+  for(let n=33;n<=42;n++)[['A','B'],['C','F'],['G','H'],['I','J'],['K','L']].forEach(function(x){bfMerge_(s,x[0]+n+':'+x[1]+n,'',n%2?C.white:'#F8FAFD',C.navy,10,false);});
+  bfMerge_(s,'A44:L44','04   /   FINANCIAL HEALTH',C.navy,C.white,12,true);
+  bfMerge_(s,'A45:F46','',C.white,C.teal,12,true);bfMerge_(s,'G45:L46','',C.white,C.purple,12,true);
+  bfMerge_(s,'A48:L49','',C.light,C.muted,9,false);s.getRange('A48').setWrap(true);
+  bfMerge_(s,'A51:L51','05   /   UTANG & PIUTANG',C.navy,C.white,12,true);
+  bfMerge_(s,'A52:F53','',C.white,C.red,12,true);
+  bfMerge_(s,'G52:L53','',C.white,C.teal,12,true);
+  bfStyleTransactions_();
+}
+function bfStyleTransactions_(){
+  const s=bfSheet_(),C=BF.palette;
+  bfPaint_(s,'A1:M1',C.navy,C.white,10,true);s.setRowHeight(1,36);s.setFrozenRows(1);s.setTabColor(C.blue);
+  [170,245,145,130,155,155,155,105,115,135,135,245,135].forEach(function(w,i){s.setColumnWidth(i+1,w);});
+  s.getRange('C2:C').setNumberFormat(bfMoneyFmt_());s.getRange('E2:E').setNumberFormat('@');
+  if(!s.getConditionalFormatRules().length){
+    const c=[['Income','#E4F5EF','#1A734E'],['Needs','#EAF2FA','#215F97'],['Wants','#F3EAFB','#7546A2']].map(function(x){return SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo(x[0]).setBackground(x[1]).setFontColor(x[2]).setRanges([s.getRange('D2:D')]).build();});
+    s.setConditionalFormatRules(c);
+  }
+}
+function bfAnalyticsSheet_(){
+  const ss=bfSS_();let s=ss.getSheetByName(BF.analytics);
+  if(s){
+    const h=String(s.getRange('A1').getValue());
+    if(h.indexOf('ARCA')!==0&&h.indexOf('BINBIN FINANCE')!==0)
+      throw new Error('Sheet Analytics sudah ada dan bukan milik Arca. Rename dulu.');
+  }
+  if(!s)s=ss.insertSheet(BF.analytics);return s;
+}
+function bfBuildAnalytics_(){
+  const s=bfAnalyticsSheet_(),C=BF.palette;s.getRange('A1:N50').clearContent();s.getRange('A1:N50').clearFormat();
+  s.getRange('A1:N50').setFontFamily('Arial').setBackground(C.white);
+  s.getRange('A1').setValue('ARCA / ANALYTICS').setFontSize(17).setFontWeight('bold').setFontColor(C.navy);
+  const heads=['Month','Income','Spending','Net Cash Flow','Needs','Wants','Saving Plan','Funds Added Net','Investment Plan'];
+  s.getRange(3,1,1,heads.length).setValues([heads]);bfPaint_(s,'A3:I3',C.navy,C.white,10,true);s.setRowHeight(3,34);
+  s.setColumnWidth(1,120);s.setColumnWidths(2,9,142);s.setColumnWidth(11,25);s.setColumnWidths(12,3,170);
+  s.getRange('L3').setValue('SPENDING BREAKDOWN').setFontWeight('bold').setFontColor(C.navy);
+  s.getRange('L4:M4').setValues([['Subcategory','Monthly expense']]);bfPaint_(s,'L4:M4',C.deep,C.white,10,true);
+  s.getRange('L22:M22').setValues([['Category','Monthly expense']]);bfPaint_(s,'L22:M22',C.deep,C.white,10,true);
+  s.setFrozenRows(3);s.setTabColor(C.purple);
+  try {
+    s.getCharts().forEach(function(chart){s.removeChart(chart);});
+    const trend=s.newChart().setChartType(Charts.ChartType.LINE)
+      .addRange(s.getRange('A3:C15')).setPosition(18,1,0,0)
+      .setOption('title','Income vs Spending · 12 Months')
+      .setOption('legend',{position:'bottom'}).setOption('backgroundColor','#FFFFFF').build();
+    const split=s.newChart().setChartType(Charts.ChartType.PIE)
+      .addRange(s.getRange('L4:M20')).setPosition(18,12,0,0)
+      .setOption('title','Spending by Subcategory')
+      .setOption('legend',{position:'right'}).build();
+    s.insertChart(trend);s.insertChart(split);
+  } catch (chartError) {console.error('Chart setup: '+chartError);}
+}
+function bfRefreshDashboard_(rows){
+  const s=bfDashboardSheet_(),header=String(s.getRange('A2').getValue());
+  if(!s||(!header.includes('ARCA')&&!header.includes('FINANCE')))throw new Error('Jalankan setup() sebelum refresh dashboard.');
+  if(header.indexOf('ARCA')!==0)s.getRange('A2').setValue('ARCA   /   PERSONAL OVERVIEW');
+  const idx=bfIndex_(rows),month=bfMonth_(),b=bfBudgetEff_(idx,month),stats=bfAllStats_(idx),C=BF.palette;
+  s.getRange('A4').setValue(bfLabel_(month)+'  •  Diperbarui '+bfDate_(null,'dd MMM yyyy HH:mm')+' WIB');
+  [['A7',stats.account.hasOpening?stats.account.total:'—'],['D7',b.income],['G7',b.spent],['J7',b.cashFlow]].forEach(function(x){s.getRange(x[0]).setValue(x[1]).setNumberFormat(bfMoneyFmt_());});
+  [['Needs',b.planned[0],b.needs],['Wants',b.wantsBudget,b.wants]].forEach(function(x,i){
+    const n=12+i;s.getRange('A'+n).setValue(x[0]).setFontWeight('bold');
+    s.getRange('D'+n).setValue(x[1]).setNumberFormat(bfMoneyFmt_());
+    s.getRange('G'+n).setValue(x[2]).setNumberFormat(bfMoneyFmt_());
+    s.getRange('J'+n).setValue(x[1]-x[2]).setNumberFormat(bfMoneyFmt_()).setFontColor(x[1]>=x[2]?C.teal:C.red);
+  });
+  s.getRange('A14').setValue('NEEDS    '+bfBar_(b.needs,b.planned[0]));
+  s.getRange('G14').setValue('WANTS    '+bfBar_(b.wants,b.wantsBudget));
+  s.getRange('A16').setValue('SAVING PLAN  '+bfRp_(b.planned[2])+'  ·  FUND ALLOCATED '+bfRp_(b.netContrib));
+  const iv=bfInvestPlan_(idx),mi=iv.months[month];
+  s.getRange('G16').setValue('INVESTMENT PLAN  '+bfRp_(b.planned[3])+(mi?'  ·  DISETOR '+bfRp_(mi.covered)+(mi.due>0?'  ·  KURANG '+bfRp_(mi.due):''):'')+
+    (iv.due-(mi?mi.due:0)>0?'  ·  bulan lain kurang '+bfRp_(iv.due-(mi?mi.due:0)):''));
+  s.getRange('A17').setValue((b.netContrib>b.savingLimit?'⚠ Saving melebihi rencana '+bfRp_(b.netContrib-b.savingLimit):'Sisa rencana saving '+bfRp_(b.savingLimit-b.netContrib))+
+    (b.wantsCut>0?'  ·  Jatah Wants '+bfRp_(b.planned[1])+' dipotong '+bfRp_(b.wantsCut)+' (defisit bulan lalu)':''));
+
+  const visibleFunds=bfVisibleFunds_(stats.account.funds).slice(0,8);
+  const fundGrid=[];
+  for(let i=0;i<8;i++){
+    const f=visibleFunds[i];
+    if(f)fundGrid.push([f.name==='emergency'?'🛡  Emergency':f.name,'','','',f.balance,'','',f.target===null?'—':f.target,'','',f.target===null?'No target':bfBar_(f.balance,f.target),'']);
+    else fundGrid.push(['','','','','','','','','','','','']);
+  }
+  s.getRange('A21:L28').setValues(fundGrid);
+  s.getRange('E21:E28').setNumberFormat(bfMoneyFmt_());
+  visibleFunds.forEach(function(f,i){
+    const r=s.getRange('H'+(21+i));
+    if(f.target!==null)r.setNumberFormat(bfMoneyFmt_());else r.setNumberFormat('@');
+  });
+  s.getRange('A29').setValue('Total reserved: '+bfRp_(stats.account.reserved)+'  •  '+visibleFunds.length+' funds  •  Semua saldo fund termasuk dalam saldo likuid.');
+
+  const shown=idx.effective.filter(function(r){
+    return ['Income','Expense','FundExpense','Refund','InvestmentBuy','InvestmentSell','Transfer','FundAllocation','FundRelease','Sweep','BalanceAdjustment','LoanBorrow','LoanLend','LoanRepay','LoanCollect'].includes(r.kind);
+  }).slice(-10).reverse();
+  const txGrid=[];
+  for(let i=0;i<10;i++){
+    const r=shown[i];
+    if(r){
+      const internal=['FundAllocation','FundRelease','Sweep','Transfer'].includes(r.kind);
+      const out=['Expense','FundExpense','InvestmentBuy','LoanLend','LoanRepay'].includes(r.kind)||(r.kind==='BalanceAdjustment'&&r.amount<0);
+      const val=internal?'↔ '+bfRp_(r.amount):(r.kind==='BalanceAdjustment'?r.amount:(out?-Math.abs(r.amount):Math.abs(r.amount)));
+      txGrid.push([r.at,'',bfSafe_(r.desc),'','','',r.kind,'',bfSafe_(r.category),'',val,'']);
+    } else txGrid.push(['','','','','','','','','','','','']);
+  }
+  s.getRange('A33:L42').setValues(txGrid);
+  shown.forEach(function(r,i){
+    const n=33+i,cell=s.getRange('K'+n);
+    const internal=['FundAllocation','FundRelease','Sweep','Transfer'].includes(r.kind);
+    const out=['Expense','FundExpense','InvestmentBuy','LoanLend','LoanRepay'].includes(r.kind)||(r.kind==='BalanceAdjustment'&&r.amount<0);
+    if(internal)cell.setNumberFormat('@').setFontColor(C.muted);
+    else cell.setNumberFormat(bfMoneyFmt_()).setFontColor(out?C.red:C.teal);
+  });
+
+  s.getRange('A45').setValue('Funds disisihkan: '+bfRp_(stats.account.reserved)+'  /  Unallocated: '+bfRp_(stats.account.free));
+  s.getRange('G45').setValue('Total likuid: '+bfRp_(stats.account.total)+'  ·  Posisi neto: '+bfRp_(stats.netWorth));
+  s.getRange('A52').setValue('Utang belum lunas: '+bfRp_(stats.loans.payable));
+  s.getRange('G52').setValue('Piutang belum diterima: '+bfRp_(stats.loans.receivable));
+  s.getRange('A48').setValue('Arca v'+BF.version+' · Data historis tetap di Transactions.');
+}
+function bfRefreshAnalytics_(rows){
+  const s=bfAnalyticsSheet_(),idx=bfIndex_(rows),now=bfMonth_(),months=[];
+  s.getRange('A1').setValue('ARCA / ANALYTICS');
+  let d=bfDateFromISO_(now+'-01');for(let n=0;n<12;n++){months.unshift(bfMonth_(d));d.setMonth(d.getMonth()-1);}
+  const values=months.map(function(m){const b=bfBudget_(idx,m);return [m,b.income,b.spent,b.cashFlow,b.needs,b.wants,b.planned[2],b.netContrib,b.planned[3]];});
+  s.getRange('A4:I15').setValues(values);s.getRange('B4:I15').setNumberFormat(bfMoneyFmt_());
+  const b=bfBudget_(idx,now),sub=Object.keys(b.subcategories).sort(function(a,c){return b.subcategories[c]-b.subcategories[a];}).map(function(name){return [bfSafe_(name),b.subcategories[name]];});
+  const cat=Object.keys(b.categories).map(function(name){return [bfSafe_(name),b.categories[name]];});
+  s.getRange('L5:M20').clearContent();s.getRange('L23:M33').clearContent();
+  if(sub.length)s.getRange('L5:M'+(4+Math.min(sub.length,16))).setValues(sub.slice(0,16));
+  if(cat.length)s.getRange('L23:M'+(22+Math.min(cat.length,11))).setValues(cat.slice(0,11));
+  s.getRange('M5:M33').setNumberFormat(bfMoneyFmt_());
+}
+function refreshDashboard(){const rows=bfAll_();bfRefreshDashboard_(rows);bfRefreshAnalytics_(rows);bfRefreshLoans_(rows);console.log('Dashboard, Analytics & Loans refreshed.');}
+
+/** Setup, security, backup and optional time triggers. */
+function setup(){
+  bfProp_('BOT_TOKEN',true);bfProp_('SPREADSHEET_ID',true);
+  const p=PropertiesService.getScriptProperties();
+  if(!p.getProperty('WEBHOOK_SECRET'))p.setProperty('WEBHOOK_SECRET',Utilities.getUuid().replace(/-/g,'')+Utilities.getUuid().replace(/-/g,''));
+  bfSheet_();bfBuildDashboard_();bfBuildAnalytics_();bfLoansSheet_();refreshDashboard();
+  console.log('Arca v'+BF.version+' setup selesai; data Transactions lama TIDAK dihapus.');
+}
+function findChatId(){
+  const r=bfTelegram_('getUpdates',{limit:100,timeout:0});
+  console.log((r.result||[]).map(function(x){return x.message&&x.message.chat&&x.message.chat.id;}).filter(Boolean).join(', ')||'Tidak ada pesan baru.');
+}
+function activateWebhook(){
+  const secret=bfProp_('WEBHOOK_SECRET',true);
+  bfProp_('ALLOWED_CHAT_ID',true);
+  const url=bfProp_('WEB_APP_URL')||ScriptApp.getService().getUrl();
+  bfAssert_(!!url&&url.indexOf('/exec')!==-1,'WEB_APP_URL deployment /exec tidak valid.');
+  const actual=url.split('?')[0]+'?access_key='+encodeURIComponent(secret);
+  const r=bfTelegram_('setWebhook',{url:actual,allowed_updates:['message','callback_query'],drop_pending_updates:false,max_connections:1});
+  console.log(r.description);
+  try{setupCommands();}catch(e){console.warn('Daftar perintah belum terpasang: '+bfRedact_(e&&e.message||e));}
+}
+const BF_COMMANDS=[
+  ['saldo','Saldo, funds, utang-piutang'],['budget','Budget bulan ini'],['riwayat','Transaksi terakhir + ID'],
+  ['undo','Batalkan aksi terakhir'],['needs','Jadikan Needs: /needs [nama/ID]'],['wants','Jadikan Wants: /wants [nama/ID]'],
+  ['edit','Ubah nominal: /edit [nama/ID] 15k'],['batal','Batalkan transaksi: /batal nama/ID'],['sub','Ubah subkategori: /sub [nama/ID] Food & Drink'],
+  ['hapusfund','Tutup sinking fund: /hapusfund nama'],['refund','Refund: /refund ID 10k'],['hutang','Utang & piutang'],
+  ['sesuaikan','Samakan saldo: /sesuaikan SALDO_ASLI'],['aturan','Aturan kategori & subkategori'],
+  ['rasio','Rasio budget: /rasio 50 30 20'],['closing','Tutup buku: /closing · /closing ulang'],
+  ['defisit','Carryover Wants'],['backup','Backup spreadsheet'],['help','Bantuan singkat']
+];
+function setupCommands(){
+  const chat=bfProp_('ALLOWED_CHAT_ID',true);
+  bfTelegram_('setMyCommands',{commands:BF_COMMANDS.map(function(c){return {command:c[0],description:c[1]};}),scope:{type:'chat',chat_id:chat}});
+  console.log('Daftar perintah terpasang ('+BF_COMMANDS.length+'). Ketik "/" di chat bot untuk melihatnya.');
+}
+function removeCommands(){
+  bfTelegram_('deleteMyCommands',{scope:{type:'chat',chat_id:bfProp_('ALLOWED_CHAT_ID',true)}});
+  console.log('Daftar perintah khusus dihapus.');
+}
+function checkWebhook(){const r=bfTelegram_('getWebhookInfo',{}).result;if(r)delete r.url;console.log(JSON.stringify(r,null,2));}
+function deactivateWebhook(){console.log(bfTelegram_('deleteWebhook',{drop_pending_updates:false}).description);}
+function bfTelegram_(method,params){
+  const url='https://api.telegram.org/bot'+bfProp_('BOT_TOKEN',true)+'/'+method;
+  let res;
+  try{res=UrlFetchApp.fetch(url,{method:'post',contentType:'application/json',payload:JSON.stringify(params||{}),muteHttpExceptions:true});}
+  catch(e){throw new Error('Telegram '+method+': koneksi gagal ('+bfRedact_(e&&e.message||e)+')');}
+  const data=JSON.parse(res.getContentText());if(!data.ok)throw new Error('Telegram '+method+': '+String(data.description||res.getResponseCode()));
+  return data;
+}
+function bfSend_(chat,text,markup){
+  const params={chat_id:String(chat),text:String(text||'').slice(0,3990),parse_mode:'HTML',disable_web_page_preview:true};
+  if(markup)params.reply_markup=markup;
+  return bfTelegram_('sendMessage',params);
+}
+function backupNow(){
+  const name='ARCA_BACKUP_'+bfDate_(null,'yyyy-MM-dd_HH-mm-ss');
+  const file=DriveApp.getFileById(bfProp_('SPREADSHEET_ID',true));
+  const copy=file.makeCopy(name);
+  console.log('Backup dibuat di Google Drive: '+copy.getName()+' | '+copy.getId());
+  return copy.getId();
+}
+function setupTriggers(){
+  ScriptApp.getProjectTriggers().forEach(function(t){
+    if(['dailyTick','weeklyBackup'].indexOf(t.getHandlerFunction())!==-1)ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('dailyTick').timeBased().everyDays(1).atHour(8).create();
+  ScriptApp.newTrigger('weeklyBackup').timeBased().onWeekDay(ScriptApp.WeekDay.SUNDAY).atHour(3).create();
+  console.log('Trigger: tutup buku + pengingat utang + refresh harian (~08 WIB), backup mingguan Minggu (~03 WIB).');
+}
+function weeklyBackup(){backupNow();}
+function dailyTick(){
+  let rows=bfAll_();const errors=[];
+  const chat=bfProp_('ALLOWED_CHAT_ID');
+  if(chat){
+    const p=PropertiesService.getScriptProperties();
+    try{if(bfAutoClosing_(chat,p))rows=bfAll_();}catch(e){errors.push('Closing otomatis: '+(e&&e.message||e));}
+    try{bfDailyLoanReminder_(rows,chat,p);}catch(e){errors.push('Pengingat utang: '+(e&&e.message||e));}
+  }
+  try{bfRefreshDashboard_(rows);bfRefreshAnalytics_(rows);bfRefreshLoans_(rows);}catch(e){errors.push('Refresh tampilan: '+(e&&e.message||e));}
+  if(errors.length)throw new Error(bfRedact_(errors.join(' | ')));
+}
+
+/* ------------------------------------------------------------------
+ * Telegram Mini App (Arca v2.0): baca + tulis interaktif via initData HMAC.
+ * ------------------------------------------------------------------ */
+const BF_EXEC_URL=/^https:\/\/script\.google\.com\/(?:a\/macros\/[^/?#]+|macros)\/s\/[A-Za-z0-9_-]+\/exec$/;
+function bfBytes_(s){return Utilities.newBlob(String(s)).getBytes();}
+function bfHex_(bytes){return bytes.map(function(b){return ('0'+((b+256)%256).toString(16)).slice(-2);}).join('');}
+function bfSafeEqual_(a,b){
+  a=String(a);b=String(b);if(a.length!==b.length)return false;
+  let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);
+  return diff===0;
+}
+function bfVerifyInitData_(initData){
+  const raw=String(initData||'');
+  if(!raw||raw.length>8192)throw new Error('auth: initData kosong');
+  const fields={};let hash='';
+  try{
+    raw.split('&').forEach(function(pair){
+      const i=pair.indexOf('=');if(i<1)return;
+      const k=decodeURIComponent(pair.slice(0,i).replace(/\+/g,' ')),v=decodeURIComponent(pair.slice(i+1).replace(/\+/g,' '));
+      if(k==='hash')hash=v;else fields[k]=v;
+    });
+  }catch(_){throw new Error('auth: format initData salah');}
+  if(!/^[0-9a-f]{64}$/.test(hash))throw new Error('auth: hash tidak ada');
+  const check=Object.keys(fields).sort().map(function(k){return k+'='+fields[k];}).join('\n');
+  const secret=Utilities.computeHmacSha256Signature(bfBytes_(bfProp_('BOT_TOKEN',true)),bfBytes_('WebAppData'));
+  if(!bfSafeEqual_(bfHex_(Utilities.computeHmacSha256Signature(bfBytes_(check),secret)),hash))throw new Error('auth: tanda tangan tidak cocok');
+  const age=bfNow_().getTime()/1000-Number(fields.auth_date||0);
+  if(!(Number(fields.auth_date)>0)||age>86400||age<-300)throw new Error('auth: sesi kedaluwarsa, buka ulang Mini App');
+  let user={};try{user=JSON.parse(fields.user||'{}');}catch(_){}
+  if(String(user.id||'')!==bfProp_('ALLOWED_CHAT_ID',true))throw new Error('auth: pengguna tidak terdaftar');
+  return user;
+}
+const BF_MINI_KINDS=['OpeningBalance','Income','Expense','FundExpense','Refund','Transfer','FundAllocation','FundRelease','Sweep',
+  'InvestmentBuy','InvestmentSell','LoanBorrow','LoanLend','LoanRepay','LoanCollect','BalanceAdjustment'];
+function bfMiniTx_(r){
+  const spend=r.kind==='Expense'||r.kind==='FundExpense'||r.kind==='Refund';
+  return {id:r.id,at:r.at,desc:r.desc,amount:r.amount,kind:r.kind,category:r.category,sub:spend?(r.subcategory||bfSub_(r.desc)):(r.subcategory||''),fund:r.fund||''};
+}
+function bfMiniAppData_(rows,month){
+  const idx=bfIndex_(rows),now=bfMonth_(),today=bfDate_();
+  const stats=bfAllStats_(idx),acc=stats.account,eff=idx.effective;
+  const b=bfBudgetEff_(idx,month),c=bfClosing_(idx,month),iv=bfInvestPlan_(idx),mi=iv.months[month];
+  const recent=eff.filter(function(r){return BF_MINI_KINDS.indexOf(r.kind)>=0&&r.kind!=='OpeningBalance';}).slice(-8).reverse().map(bfMiniTx_);
+  const transactions=(idx.byMonth[month]||[]).filter(function(r){return BF_MINI_KINDS.indexOf(r.kind)>=0;})
+    .sort(function(x,y){return x.at<y.at?1:x.at>y.at?-1:y.idx-x.idx;}).slice(0,1000).map(bfMiniTx_);
+  const unc=(idx.byMonth[now]||[]).filter(function(r){return r.kind==='Expense'&&r.category==='Uncategorized';});
+  const funds=bfVisibleFunds_(acc.funds).map(function(f){return {name:f.name,balance:f.balance,target:f.target};});
+  const loans=stats.loans.active.map(function(l){
+    return {id:l.id,type:l.kind==='LoanLend'?'piutang':'utang',person:l.person,remaining:l.remaining,original:l.original,due:l.due||'',overdue:!!(l.due&&l.due<today)};
+  });
+  const trend=[];let m=month;
+  for(let i=0;i<6;i++){const t=bfBudget_(idx,m);trend.unshift({month:m,income:t.income,spent:t.spent});m=bfPrevMonth_(m);}
+  const subs=Object.keys(b.subcategories).map(function(k){return [k,b.subcategories[k]];})
+    .filter(function(x){return x[1]>0;}).sort(function(x,y){return y[1]-x[1];});
+  return {ok:true,v:BF.version,generatedAt:bfDate_(bfNow_(),'yyyy-MM-dd HH:mm'),today:today,month:month,current:now,start:idx.startMonth,
+    saldo:{total:acc.total,free:acc.free,reserved:acc.reserved,receivable:stats.loans.receivable,payable:stats.loans.payable,net:stats.netWorth,hasOpening:acc.hasOpening,investDue:iv.due},
+    budget:{income:b.income,spent:b.spent,cashFlow:b.cashFlow,planned:b.planned,ratio:bfRatioAt_(idx,month===now?today:month+'-31'),
+      needs:b.needs,wants:b.wants,unknown:b.unknown,wantsBudget:b.wantsBudget,wantsCut:b.wantsCut,wantsCarryIn:b.wantsCarryIn,
+      netContrib:b.netContrib,savingLimit:b.savingLimit,fundSpent:b.fundSpent,swept:c.swept,sweep:c.sweep,subcategories:subs,
+      invest:{plan:b.planned[3],tracked:!!mi,covered:mi?mi.covered:0,due:mi?mi.due:0,dueAll:iv.due,surplus:iv.surplus}},
+    attention:{count:unc.length,total:unc.reduce(function(n,r){return n+r.amount;},0)},
+    uncategorized:unc.slice().reverse().map(bfMiniTx_),
+    recent:recent,transactions:transactions,funds:funds,loans:loans,trend:trend};
+}
+function bfMiniWrite_(rows,action,p){
+  const idx=bfIndex_(rows),today=bfDate_();
+  const requireDate=function(raw){
+    const d=raw?String(raw):today;
+    bfAssert_(bfValidIsoDate_(d),'Tanggal tidak valid (format YYYY-MM-DD).');
+    return d;
+  };
+  const requirePos=function(raw,msg){
+    const n=bfParseAmount_(raw);
+    bfAssert_(bfPositive_(n),msg||'Nominal harus lebih dari 0.');
+    return n;
+  };
+  if(action==='create'){
+    const kind=String(p.kind||'Expense'),at=requireDate(p.at);
+    const amount=requirePos(p.amount,'Nominal tidak valid.');
+    const state=bfAccounts_(idx);
+    if(kind==='Expense'){
+      const desc=bfClean_(p.desc||'');
+      bfAssert_(!!desc&&desc.length<=120,'Deskripsi wajib diisi (maks. 120 karakter).');
+      const rules=bfRules_(rows),rule=bfRuleFor_(rules,desc);
+      const explicitCat=p.category==='Needs'||p.category==='Wants';
+      const cat=explicitCat?p.category:((rule&&rule.category)||bfCat_(desc));
+      const explicitSub=p.subcategory&&p.subcategory!=='Auto';
+      const sub=explicitSub?bfClean_(p.subcategory):((rule&&rule.subcategory)||bfSub_(desc));
+      bfAssert_(sub.length<=50,'Subkategori maksimal 50 karakter.');
+      const meta=(!explicitCat&&rule&&rule.key)?{catRule:rule.key}:{};
+      return {events:[bfNew_('Expense',desc,amount,{category:cat,subcategory:sub,at:at,meta:meta})],toast:'Pengeluaran dicatat'};
+    }
+    if(kind==='Income'){
+      const desc=bfClean_(p.desc||'Pemasukan');
+      bfAssert_(!!desc&&desc.length<=120,'Deskripsi wajib diisi (maks. 120 karakter).');
+      const alloc=bfBudgetParts_(amount,bfRatioAt_(idx,at));
+      return {events:[bfNew_('Income',desc,amount,{category:'Income',subcategory:'Income',at:at,meta:{allocation:alloc}})],toast:'Pemasukan dicatat'};
+    }
+    if(kind==='InvestmentBuy'){
+      bfAssert_(state.hasOpening,'Atur /saldoawal terlebih dahulu.');
+      bfAssert_(state.free>=amount,'Uang bebas tidak cukup ('+bfRp_(state.free)+').');
+      return {events:[bfNew_('InvestmentBuy','Setor investasi',amount,{category:'Investment',at:at})],toast:'Setoran investasi dicatat'};
+    }
+    if(kind==='InvestmentSell'){
+      bfAssert_(state.hasOpening,'Atur /saldoawal terlebih dahulu.');
+      return {events:[bfNew_('InvestmentSell','Tarik investasi',amount,{category:'Investment',at:at})],toast:'Penarikan investasi dicatat'};
+    }
+    if(kind==='LoanBorrow'||kind==='LoanLend'){
+      const due=p.due?bfLoanDate_(String(p.due)):'';
+      const res=bfLoanOpen_(kind,String(p.person||''),amount,due,rows);
+      return {events:res.events,toast:kind==='LoanBorrow'?'Utang dicatat':'Piutang dicatat'};
+    }
+    throw new Error('Jenis transaksi tidak dikenali.');
+  }
+  if(action==='categorize'){
+    const cat=String(p.category||'');
+    bfAssert_(cat==='Needs'||cat==='Wants','Kategori harus Needs atau Wants.');
+    const res=bfCategoryButton_(rows,String(p.id||''),cat);
+    return {events:res.events,toast:String(res.toast||'').replace(/^(?:✅|✓|✔️|↩️)\s*/u,'')};
+  }
+  if(action==='edit'){
+    const id=String(p.id||'');
+    const target=idx.effective.filter(function(r){return r.id===id;})[0];
+    bfAssert_(!!target,'Transaksi #'+id+' tidak ditemukan.');
+    bfAssert_(['Expense','FundExpense','Income','InvestmentBuy','InvestmentSell'].indexOf(target.kind)>=0,'Transaksi jenis '+target.kind+' tidak bisa diedit lewat sini.');
+    const patch={},isSpend=target.kind==='Expense'||target.kind==='FundExpense';
+    if(p.desc!==undefined){
+      const d=bfClean_(p.desc);bfAssert_(!!d&&d.length<=120,'Deskripsi wajib diisi (maks. 120 karakter).');
+      if(d!==target.desc)patch.desc=d;
+    }
+    if(p.amount!==undefined){
+      const amt=requirePos(p.amount,'Nominal harus lebih dari 0.');
+      if(isSpend){
+        const refunded=idx.effective.filter(function(r){return r.kind==='Refund'&&String(r.meta.ref)===target.id;}).reduce(function(n,r){return n+r.amount;},0);
+        bfAssert_(amt>=refunded,'Nominal baru lebih kecil dari total refund ('+bfRp_(refunded)+').');
+      }
+      if(amt!==target.amount)patch.amount=amt;
+    }
+    if(p.at!==undefined){
+      const at=requireDate(p.at);
+      if(at!==target.at)patch.at=at;
+    }
+    if(isSpend&&p.category!==undefined){
+      bfAssert_(p.category==='Needs'||p.category==='Wants'||p.category==='Uncategorized','Kategori tidak valid.');
+      if(p.category!==target.category)patch.category=p.category;
+    }
+    if(isSpend&&p.subcategory!==undefined){
+      const sub=bfClean_(p.subcategory);
+      bfAssert_(!!sub&&sub.length<=50,'Subkategori tidak valid.');
+      if(sub!==target.subcategory)patch.subcategory=sub;
+    }
+    if(target.kind==='Income'&&(patch.amount!==undefined||patch.at!==undefined)){
+      const newAmt=patch.amount!==undefined?patch.amount:target.amount;
+      const newAt=patch.at!==undefined?patch.at:target.at;
+      patch.meta={allocation:bfBudgetParts_(newAmt,bfRatioAt_(idx,newAt))};
+    }
+    bfAssert_(Object.keys(patch).length>0,'Tidak ada perubahan.');
+    let rule=null;
+    if(target.kind==='Expense'&&p.saveRule!==false&&(patch.category==='Needs'||patch.category==='Wants'||patch.subcategory)){
+      rule={key:bfRuleKey_(patch.desc!==undefined?patch.desc:target.desc)};
+      if(patch.category==='Needs'||patch.category==='Wants')rule.category=patch.category;
+      if(patch.subcategory)rule.subcategory=patch.subcategory;
+    }
+    const meta={ref:target.id,patch:patch};
+    if(rule)meta.rule=rule;
+    return {events:[bfNew_('Correction','Koreksi #'+target.id,0,{meta:meta})],toast:'Transaksi diperbarui'};
+  }
+  if(action==='cancel'){
+    const res=bfBatalById_(rows,String(p.id||''));
+    return {events:res.events,toast:'Transaksi dibatalkan'};
+  }
+  if(action==='fund_create'){
+    const name=bfName_(p.name||'');
+    bfAssert_(bfValidName_(name),'Nama fund tidak valid (maks. 60 karakter).');
+    bfAssert_(name!=='emergency','Fund Emergency sudah ada secara default.');
+    let target=0;
+    if(p.target!==null&&p.target!==undefined&&String(p.target).trim()!==''&&Number(p.target)!==0){
+      target=requirePos(p.target,'Target fund harus lebih dari 0.');
+    }
+    return {events:[bfNew_('FundTarget','Target '+name,target,{fund:name,category:'Fund'})],toast:'Fund '+name+' disimpan'};
+  }
+  if(action==='fund_allocate'){
+    const name=bfName_(p.name||''),amt=requirePos(p.amount),s=bfAccounts_(idx);
+    bfAssert_(s.hasOpening,'Atur /saldoawal terlebih dahulu.');
+    bfAssert_(name==='emergency'||(!!s.funds[name]&&!s.funds[name].closed),'Fund belum ada atau sudah ditutup.');
+    bfAssert_(s.free>=amt,'Uang bebas tidak cukup ('+bfRp_(s.free)+').');
+    return {events:[bfNew_('FundAllocation','Alokasi '+name,amt,{fund:name,category:'Fund'})],toast:'Dialokasikan ke '+name};
+  }
+  if(action==='fund_release'){
+    const name=bfName_(p.name||''),amt=requirePos(p.amount),f=bfFunds_(idx)[name];
+    bfAssert_(!!f&&f.balance>=amt,'Saldo fund '+name+' tidak cukup.');
+    return {events:[bfNew_('FundRelease','Tarik '+name,amt,{fund:name,category:'Fund'})],toast:'Dana ditarik dari '+name};
+  }
+  if(action==='fund_expense'){
+    const name=bfName_(p.name||''),desc=bfClean_(p.desc||''),amt=requirePos(p.amount),at=requireDate(p.at);
+    bfAssert_(!!desc&&desc.length<=120,'Deskripsi belanja wajib diisi.');
+    const f=bfFunds_(idx)[name];
+    bfAssert_(!!f&&f.balance>=amt,'Saldo '+name+' tidak cukup.');
+    const cat=(p.category==='Needs'||p.category==='Wants')?p.category:bfCat_(desc);
+    const sub=(p.subcategory&&p.subcategory!=='Auto')?bfClean_(p.subcategory):bfSub_(desc);
+    return {events:[bfNew_('FundExpense',desc,amt,{fund:name,category:cat,subcategory:sub,at:at})],toast:'Belanja dari fund '+name+' dicatat'};
+  }
+  if(action==='fund_close'){
+    bfAssert_(p.confirm===true,'Konfirmasi diperlukan untuk menutup fund.');
+    const res=bfCloseFundAction_(rows,String(p.name||''),true);
+    return {events:res.events,toast:'Fund ditutup'};
+  }
+  if(action==='loan_pay'){
+    const loan=bfLoanResolve_(rows,String(p.id||''),'');
+    const amt=p.amount==='full'?loan.remaining:requirePos(p.amount);
+    const res=bfLoanPay_(rows,loan,amt);
+    return {events:res.events,toast:'Pembayaran dicatat'};
+  }
+  if(action==='ratio'){
+    const ratio=Array.isArray(p.ratio)?p.ratio.map(Number):[];
+    bfAssert_(ratio.length===4&&ratio.every(function(n){return Number.isInteger(n)&&n>=0&&n<=100;})&&ratio.reduce(function(a,b){return a+b;},0)===100,'Total rasio harus 100%.');
+    const effective=p.effective==='next'?bfNextMonth_(today.slice(0,7))+'-01':today;
+    return {events:[bfNew_('BudgetRule','Rasio '+ratio.join('/'),0,{meta:{ratio:ratio,effective:effective}})],toast:'Rasio '+ratio.join('/')+' disimpan'};
+  }
+  throw new Error('Aksi tidak dikenali: '+action);
+}
+function bfMiniApp_(e){
+  let out;
+  try{
+    let body={};try{body=JSON.parse(String(e.postData&&e.postData.contents||'{}'));}catch(_){throw new Error('auth: format permintaan salah');}
+    bfVerifyInitData_(body.initData);
+    const month=/^\d{4}-\d\d$/.test(String(body.month||''))?String(body.month):bfMonth_();
+    const action=body.action?String(body.action):'read';
+    if(action==='read'){
+      out=bfMiniAppData_(bfAll_(),month);
+    } else {
+      let rowsAfter=null,toastMsg='Berhasil.';
+      const lock=LockService.getScriptLock();lock.waitLock(25000);
+      try{
+        const rows=bfAll_();
+        const res=bfMiniWrite_(rows,action,body.payload||{});
+        toastMsg=res.toast||toastMsg;
+        if(res.events&&res.events.length){
+          bfCheckState_(bfApply_(rows,res.events));
+          const eventId='8'+Date.now()+String(Math.floor(Math.random()*90+10));
+          bfAppend_(res.events,eventId);
+        }
+        rowsAfter=bfAll_();
+      } finally {lock.releaseLock();}
+      try{bfRefreshDashboard_(rowsAfter);bfRefreshAnalytics_(rowsAfter);bfRefreshLoans_(rowsAfter);}catch(d){console.error('Dashboard refresh: '+bfRedact_(d&&d.stack||d));}
+      out=Object.assign(bfMiniAppData_(rowsAfter,month),{toast:toastMsg});
+    }
+  }catch(err){
+    const msg=bfRedact_(err&&err.message||String(err)),auth=msg.indexOf('auth:')===0;
+    console.warn('Mini App: '+msg.slice(0,200));
+    out={ok:false,code:auth?'auth':'error',error:auth?msg.slice(6):msg};
+  }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+function activateMiniApp(){
+  const base=bfProp_('MINIAPP_URL',true).trim();
+  bfAssert_(/^https:\/\/[^\s?#]+$/.test(base),'MINIAPP_URL harus alamat https tanpa ? atau #, misalnya https://nama.github.io/arca/');
+  const exec=String(bfProp_('WEB_APP_URL')||ScriptApp.getService().getUrl()||'').split('?')[0];
+  bfAssert_(BF_EXEC_URL.test(exec),'Alamat web app /exec tidak valid. Isi Script Property WEB_APP_URL dengan URL deployment yang berakhiran /exec.');
+  const url=base+'?api='+encodeURIComponent(exec);
+  bfTelegram_('setChatMenuButton',{chat_id:bfProp_('ALLOWED_CHAT_ID',true),menu_button:{type:'web_app',text:'Dashboard',web_app:{url:url}}});
+  console.log('Tombol Dashboard terpasang di chat bot Arca.');
+}
+function deactivateMiniApp(){
+  bfTelegram_('setChatMenuButton',{chat_id:bfProp_('ALLOWED_CHAT_ID',true),menu_button:{type:'default'}});
+  console.log('Tombol Dashboard dilepas.');
+}
+
+/** Entrypoint; obey single allowlisted chat and secret URL. */
+function doGet(){return HtmlService.createHtmlOutput('Arca aktif.');}
+function doPost(e){
+  if(e&&e.parameter&&e.parameter.api==='miniapp')return bfMiniApp_(e);
+  if(!e||!e.parameter||e.parameter.access_key!==bfProp_('WEBHOOK_SECRET',true))return HtmlService.createHtmlOutput('OK');
+  let chat=null;
+  try {
+    const payload=JSON.parse(e.postData&&e.postData.contents||'{}');
+    if(payload.callback_query){bfCallbackQuery_(payload);return HtmlService.createHtmlOutput('OK');}
+    const msg=payload.message;
+    if(!msg||!msg.chat||typeof msg.text!=='string')return HtmlService.createHtmlOutput('OK');
+    const chatId=String(msg.chat.id);
+    if(chatId!==bfProp_('ALLOWED_CHAT_ID',true)||msg.chat.type!=='private')return HtmlService.createHtmlOutput('OK');
+    chat=chatId;
+    BF_CLOCK_=bfMessageClock_(msg.date);
+    const id=String(payload.update_id),rawText=String(msg.text).trim(),text=bfClean_(rawText);
+    if(!/^\d+$/.test(id)||!text)return HtmlService.createHtmlOutput('OK');
+    const lock=LockService.getScriptLock();lock.waitLock(25000);
+    let output=null,changed=false;
+    try{
+      const rows=bfAll_();
+      if(bfAlready_(rows,id))return HtmlService.createHtmlOutput('OK');
+      if(text.charAt(0)==='/')output=bfCommand_(text,rows,chat);
+      else {
+        const singleLine=!/\n/.test(rawText);
+        const specialReply=singleLine?(bfCloseFundMessage_(text,rows)||bfLoanMessage_(text,rows,chat)):null;
+        if(specialReply){output=specialReply;} else {
+          const events=bfNewEvents_(rawText,rows);
+          const later=bfApply_(rows,events),monthly=bfBudget_(later,bfMonth_());
+          let details=events.map(function(x){return (x.kind==='Income'?'📥':x.kind==='Expense'?'↘️':x.kind==='InvestmentBuy'?'📈':x.kind==='InvestmentSell'?'💵':'✅')+' '+bfHtml_(x.desc)+' · '+bfRp_(x.amount)+
+            (x.kind==='Expense'?' · '+(x.category==='Uncategorized'?'belum berkategori':x.category+(x.meta&&x.meta.catRule?' (aturan)':'')):'');}).join('\n');
+          const markup=bfCategoryKeyboard_(events,id);
+          if(markup)details+='\n\nPilih kategorinya lewat tombol. Pilihanmu diingat untuk transaksi berikutnya.';
+          const late=bfLateClosingNote_(later,events);
+          if(late)details+='\n\n'+late;
+          if(events.some(function(x){return x.kind==='Income';})){
+            details+='\n\n<b>Budget '+bfMonth_()+'</b>\nNeeds '+bfRp_(monthly.planned[0])+' · Wants '+bfRp_(monthly.planned[1])+
+              '\nSaving '+bfRp_(monthly.planned[2])+' · Invest '+bfRp_(monthly.planned[3]);
+          }
+          if(events.some(function(x){return x.kind==='FundAllocation'||x.kind==='FundRelease';})){
+            const s=bfAccounts_(later), b=bfBudget_(later,bfMonth_());
+            details+='\n\n<b>FUNDS</b>\nReserved '+bfRp_(s.reserved)+' · Saldo total '+bfRp_(s.total);
+            if(b.netContrib>b.savingLimit)details+='\n⚠️ Alokasi funds bulan ini melebihi rencana Saving '+bfRp_(b.netContrib-b.savingLimit);
+          }
+          if(events.some(function(x){return x.kind==='InvestmentBuy'||x.kind==='InvestmentSell';}))details+='\n\n'+bfInvestNote_(rows,later,events);
+          output={events:events,text:'✅ <b>BERHASIL DICATAT</b>\n'+details,markup:markup};
+        }
+      }
+      if(output&&output.events&&output.events.length){
+        bfCheckState_(bfApply_(rows,output.events));
+        bfAppend_(output.events,id);changed=true;
+      }
+    } finally {lock.releaseLock();}
+    if(output&&output.text)bfSend_(chat,output.text,output.markup);
+    if(changed){try{const now=bfAll_();bfRefreshDashboard_(now);bfRefreshAnalytics_(now);bfRefreshLoans_(now);}catch(d){console.error('Dashboard refresh: '+bfRedact_(d&&d.stack||d));}}
+  } catch(err){
+    console.error(bfRedact_(err&&err.stack||err));
+    const reason=bfRedact_(err&&err.message||String(err)).slice(0,900);
+    if(chat){try{bfSend_(chat,'⚠️ <b>PERINTAH GAGAL</b>\n'+bfHtml_(reason)+'\n<i>Cek /riwayat sebelum mengulang.</i>');}catch(_){} }
+  } finally {
+    BF_CLOCK_=null;
+  }
+  return HtmlService.createHtmlOutput('OK');
+}
+
+/* ------------------------------------------------------------------
+ * Debt & Lending (Arca).
+ * ------------------------------------------------------------------ */
+function bfLoans_(rowsOrIdx){
+  const items={},effective=bfIndex_(rowsOrIdx).effective;
+  effective.forEach(function(r){
+    if(r.kind==='LoanBorrow'||r.kind==='LoanLend'){
+      bfAssert_(!items[r.id],'Duplikat ID pinjaman: '+r.id);
+      bfAssert_(bfPositive_(r.amount),'Nominal pinjaman harus positif.');
+      const peer=bfClean_(r.meta.person||'');
+      bfAssert_(bfValidName_(peer),'Nama pemberi/penerima pinjaman tidak valid.');
+      items[r.id]={id:r.id,kind:r.kind,person:peer,original:r.amount,paid:0,remaining:r.amount,
+        due:r.meta.due||'',at:r.at,account:r.account,description:r.desc};
+    }
+  });
+  effective.forEach(function(r){
+    if(r.kind==='LoanRepay'||r.kind==='LoanCollect'){
+      const loan=items[String(r.meta.ref)];
+      bfAssert_(!!loan,'Pelunasan mengacu ke ID pinjaman yang tidak ada/terhapus: '+r.meta.ref);
+      bfAssert_(r.kind===(loan.kind==='LoanBorrow'?'LoanRepay':'LoanCollect'),'Jenis pelunasan tidak cocok dengan pinjaman.');
+      bfAssert_(bfPositive_(r.amount),'Nilai pelunasan harus positif.');
+      loan.paid+=r.amount;loan.remaining=loan.original-loan.paid;
+      bfAssert_(loan.remaining>=0,'Pembayaran melebihi sisa pinjaman #'+loan.id);
+    }
+    if(r.kind==='LoanDue'){
+      const loan=items[String(r.meta.ref)];
+      bfAssert_(!!loan,'Pinjaman untuk perubahan jatuh tempo tidak ditemukan.');
+      loan.due=r.meta.due||'';
+    }
+  });
+  const active=Object.keys(items).map(function(k){return items[k];}).filter(function(x){return x.remaining>0;});
+  return {items:items,active:active,
+    payable:active.filter(function(x){return x.kind==='LoanBorrow';}).reduce(function(n,x){return n+x.remaining;},0),
+    receivable:active.filter(function(x){return x.kind==='LoanLend';}).reduce(function(n,x){return n+x.remaining;},0)};
+}
+function bfLoanDate_(text){
+  const raw=bfClean_(text).toLowerCase();
+  if(/^\d{4}-\d{2}-\d{2}$/.test(raw)){
+    bfAssert_(bfValidIsoDate_(raw),'Tanggal tempo tidak valid.');return raw;
+  }
+  if(raw==='besok'){
+    const d=bfDateFromISO_(bfDate_());d.setDate(d.getDate()+1);return bfDate_(d);
+  }
+  const m=raw.match(/^(\d{1,2})\s+([a-z]+)(?:\s+(\d{4}))?$/);
+  bfAssert_(!!m&&BF_MONTHS[m[2]],'Gunakan tempo YYYY-MM-DD, besok, atau 25 okt.');
+  const now=bfDate_(),year=Number(m[3]||now.slice(0,4));
+  let iso=year+'-'+String(BF_MONTHS[m[2]]).padStart(2,'0')+'-'+String(Number(m[1])).padStart(2,'0');
+  if(!m[3]&&iso<now)iso=(year+1)+iso.slice(4);
+  bfAssert_(bfValidIsoDate_(iso),'Tanggal tempo tidak valid.');
+  return iso;
+}
+function bfLoanOpen_(kind,person,amount,due,rows,account){
+  const peer=bfClean_(person),acct=bfName_(account||BF.defaultAccount),s=bfAccounts_(rows);
+  bfAssert_(bfValidName_(peer),'Nama teman tidak valid (maksimal 60 karakter).');
+  bfAssert_(!BF_AMOUNT_IN_TEXT.test(peer),'Nama tidak boleh berisi nominal ("'+peer+'"). '+bfLoanHint_());
+  bfAssert_(bfPositive_(amount),'Nominal harus positif.');
+  bfAssert_(s.hasOpening,'Atur /saldoawal terlebih dahulu supaya kas akurat.');
+  bfAssert_(Object.prototype.hasOwnProperty.call(s.byAccount,acct),'Akun tidak ditemukan: '+acct);
+  const event=bfNew_(kind,(kind==='LoanBorrow'?'Pinjam dari ':'Dipinjamkan ke ')+peer,amount,
+    {account:acct,category:'Loan',at:bfDate_(),meta:{person:peer,due:due||''}});
+  return bfResult_([event],rows, (kind==='LoanBorrow'?'🤝 <b>UTANG DICATAT</b>':'🤝 <b>PIUTANG DICATAT</b>')+
+    '\n'+bfHtml_(peer)+' · <b>'+bfRp_(amount)+'</b>'+
+    (due?'\nJatuh tempo: '+bfHtml_(due):'\nTanpa tanggal tempo')+
+    '\n<i>Saldo kas '+(kind==='LoanBorrow'?'bertambah':'berkurang')+', bukan income/expense budget.</i>');
+}
+function bfLoanResolve_(rows,ref,direction){
+  const all=bfLoans_(rows),key=String(ref||'').replace(/^#/,''),active=all.active.filter(function(x){return !direction||x.kind===direction;});
+  if(all.items[key]){
+    const loan=all.items[key];
+    bfAssert_(loan.remaining>0,'Pinjaman #'+key+' sudah lunas. Lihat /hutang.');
+    bfAssert_(!direction||loan.kind===direction,'Jenis pembayaran salah: #'+key+' adalah '+(loan.kind==='LoanBorrow'?'utangmu (pakai bayar)':'piutangmu (pakai terima)')+'.');
+    return loan;
+  }
+  const matches=active.filter(function(x){return bfName_(x.person)===bfName_(key);});
+  bfAssert_(matches.length>0,/^\d+$/.test(key)?'Pinjaman #'+key+' tidak ditemukan. Lihat /hutang.':'Tidak ada pinjaman aktif atas nama '+ref+'. Ketik /hutang untuk melihat daftar.');
+  bfAssert_(matches.length===1,'Ada '+matches.length+' pinjaman aktif atas nama '+ref+'. Pakai ID dari /hutang.');
+  return matches[0];
+}
+function bfLoanPay_(rows,loan,amount,account){
+  const s=bfAccounts_(rows),acct=bfName_(account||BF.defaultAccount);
+  bfAssert_(bfPositive_(amount)&&amount<=loan.remaining,'Nominal harus positif dan tidak melebihi sisa '+bfRp_(loan.remaining)+'.');
+  bfAssert_(Object.prototype.hasOwnProperty.call(s.byAccount,acct),'Akun belum ada.');
+  const kind=loan.kind==='LoanBorrow'?'LoanRepay':'LoanCollect';
+  const event=bfNew_(kind,(kind==='LoanRepay'?'Bayar ke ':'Diterima dari ')+loan.person,amount,
+    {category:'Loan',account:acct,meta:{ref:loan.id,person:loan.person}});
+  return bfResult_([event],rows,'✅ <b>'+(kind==='LoanRepay'?'PEMBAYARAN UTANG':'PENGEMBALIAN PIUTANG')+'</b>\n'+
+    bfHtml_(loan.person)+' · '+bfRp_(amount)+'\nSisa: <b>'+bfRp_(loan.remaining-amount)+'</b>');
+}
+function bfLoanCommand_(params,rows,chat){
+  const p=bfClean_(params),props=PropertiesService.getScriptProperties();
+  if(!p||/^list$/i.test(p))return {text:bfRenderLoans_(rows)};
+  if(/^batal$/i.test(p)){props.deleteProperty('BF_LOAN_PENDING_'+chat);return {text:'✅ Form pinjaman dibatalkan. Belum ada transaksi yang dibuat.'};}
+  if(/^pengingat\s+(on|off)$/i.test(p)){
+    const enabled=/on$/i.test(p);props.setProperty('BF_LOAN_REMINDERS',enabled?'on':'off');
+    return {text:'🔔 Pengingat harian utang-piutang '+(enabled?'diaktifkan.':'dimatikan.')};
+  }
+  let m=p.match(/^tempo\s+(.+?)\s+(\d{4}-\d\d-\d\d|besok|hapus|tanpa|\d{1,2}\s+[a-z]+(?:\s+\d{4})?)$/i);
+  if(m){const loan=bfLoanResolve_(rows,m[1],'');
+    const due=/^(hapus|tanpa)$/i.test(m[2])?'':bfLoanDate_(m[2]);
+    return bfResult_([bfNew_('LoanDue','Ubah jatuh tempo #'+loan.id,0,{category:'Loan',meta:{ref:loan.id,due:due}})],rows,
+      '🗓️ Jatuh tempo '+bfHtml_(loan.person)+' menjadi '+(due?bfHtml_(due):'tanpa tempo')+'.');
+  }
+  m=p.match(/^lunas\s+(.+)$/i);
+  if(m){
+    const ref=m[1].trim();
+    bfAssert_(/^#?\d+$/.test(ref)||!/\s(?:rp\.?\s*)?(?:\d+(?:[.,]\d+)?\s*(?:k|rb|ribu|jt|juta)|\d{1,3}(?:[.,]\d{3})+|\d{4,})$/i.test(' '+ref),
+      '/hutang lunas tidak memakai nominal. Untuk bayar sebagian: bayar utang Andi 10k atau Andi balikin 10k.');
+    const loan=bfLoanResolve_(rows,ref,'');
+    return bfLoanPay_(rows,loan,loan.remaining);
+  }
+  m=p.match(/^(bayar|terima)\s+(.+?)\s+((?:rp\.?\s*)?[\d.,]+\s*(?:k|rb|ribu|jt|juta)?)$/i);
+  bfAssert_(!!m,'Gunakan /hutang, /hutang lunas Andi, /hutang tempo Andi 25 nov, atau /hutang pengingat on|off.');
+  const kind=m[1].toLowerCase();
+  const loan=bfLoanResolve_(rows,m[2],kind==='bayar'?'LoanBorrow':'LoanLend');
+  return bfLoanPay_(rows,loan,bfMoneyInput_(m[3]));
+}
+function bfLoanMessage_(input,rows,chat){
+  const text=bfClean_(input),key='BF_LOAN_PENDING_'+chat,props=PropertiesService.getScriptProperties();
+  const account=bfName_(BF.defaultAccount);
+  const pending=bfObject_(props.getProperty(key));
+  const pattern='((?:rp\\.?\\s*)?[\\d.,]+\\s*(?:k|rb|ribu|jt|juta)?)';
+  const open=text.match(new RegExp('^(pinjem|pinjam|dipinjem|dipinjam)\\s+'+pattern+'(?:\\s+(?:dari|sama|oleh|ke)\\s+(.+?))?(?:\\s+tempo\\s+(.+))?$','i'));
+  if(open){
+    const kind=/^di/i.test(open[1])?'LoanLend':'LoanBorrow',amount=bfMoney_(open[2]);
+    bfAssert_(bfPositive_(amount),'Nominal pinjaman tidak valid.');
+    const name=bfClean_(open[3]||''),due=open[4]?bfLoanDate_(open[4]):'';
+    if(!name){props.setProperty(key,bfJson_({kind:kind,amount:amount,due:due,account:account,ts:Date.now()}));
+      return {text:kind==='LoanBorrow'?'Dari siapa kamu meminjam '+bfRp_(amount)+'? Balas <code>dari Andi</code> atau ketik <code>/hutang batal</code>.':
+        'Siapa yang meminjam '+bfRp_(amount)+' darimu? Balas <code>sama Budi</code> atau ketik <code>/hutang batal</code>.'};
+    }
+    props.deleteProperty(key);
+    return bfLoanOpen_(kind,name,amount,due,rows,account);
+  }
+  let m=text.match(new RegExp('^bayar\\s+utang\\s+(.+?)\\s+'+pattern+'$','i'));
+  if(m)return bfLoanPay_(rows,bfLoanResolve_(rows,m[1],'LoanBorrow'),bfMoneyInput_(m[2]),account);
+  m=text.match(new RegExp('^(.+?)\\s+(?:balikin|balikin uang|ngembaliin|bayar piutang)\\s+'+pattern+'$','i'));
+  if(m)return bfLoanPay_(rows,bfLoanResolve_(rows,m[1],'LoanLend'),bfMoneyInput_(m[2]),account);
+  if(pending.kind&&Date.now()-Number(pending.ts)<10*60*1000){
+    if(/^(batal|cancel|gak jadi|ga jadi|gajadi|gk jadi|nggak jadi|ngga jadi|enggak jadi|tidak jadi|ndak jadi)$/i.test(text)){
+      props.deleteProperty(key);return {text:'✅ Form pinjaman dibatalkan. Belum ada transaksi yang dibuat.'};
+    }
+    const answer=text.replace(/^(?:dari|sama|oleh|ke)\s+/i,'');
+    if(bfValidName_(answer)&&!/\d/.test(answer)){
+      props.deleteProperty(key);
+      return bfLoanOpen_(pending.kind,answer,pending.amount,pending.due,rows,pending.account);
+    }
+  }
+  if(pending.kind&&Date.now()-Number(pending.ts)>=10*60*1000)props.deleteProperty(key);
+  return null;
+}
+function bfRenderLoans_(rows){
+  const loans=bfLoans_(rows),today=bfDate_();
+  const display=function(kind){const l=loans.active.filter(function(x){return x.kind===kind;}).sort(function(a,b){return (a.due||'9999').localeCompare(b.due||'9999');});
+    return l.length?l.map(function(x){return '• <b>'+bfHtml_(x.person)+'</b> · '+bfRp_(x.remaining)+'\n  #<code>'+bfHtml_(x.id)+'</code> · '+
+      (x.due?(x.due<today?'⚠️ Terlambat · ':'Tempo ')+x.due:'Tanpa tempo');}).join('\n'):'Tidak ada.';};
+  return '◈ <b>UTANG &amp; PIUTANG</b>\n\n🔴 <b>HARUS DIKEMBALIKAN</b> ('+bfRp_(loans.payable)+')\n'+display('LoanBorrow')+
+    '\n\n🟢 <b>HARUS DITAGIH</b> ('+bfRp_(loans.receivable)+')\n'+display('LoanLend')+
+    '\n━━━━━━━━━━━━\n🔔 Pengingat harian: '+(PropertiesService.getScriptProperties().getProperty('BF_LOAN_REMINDERS')==='off'?'OFF':'ON')+
+    '\n<code>bayar utang Andi 10k</code> · <code>Budi balikin 20k</code>\n<code>/hutang lunas Andi</code> · <code>/hutang tempo Andi 25 nov</code>';
+}
+function bfDailyLoanReminder_(rows,chat,props){
+  if(props.getProperty('BF_LOAN_REMINDERS')==='off')return;
+  const day=bfDate_(),key='BF_LOAN_REMINDER_SENT_'+day;
+  if(props.getProperty(key))return;
+  const active=bfLoans_(rows).active;
+  if(!active.length)return;
+  const lines=active.slice(0,25).map(function(x){return (x.kind==='LoanBorrow'?'🔴 Bayar ':'🟢 Tagih ')+bfHtml_(x.person)+' · '+bfRp_(x.remaining)+
+    (x.due?(x.due<day?' · TERLAMBAT':x.due===day?' · HARI INI':' · tempo '+x.due):'');});
+  bfSend_(chat,'🔔 <b>PENGINGAT UTANG &amp; PIUTANG</b>\n\n'+lines.join('\n')+
+    (active.length>25?'\n…dan '+(active.length-25)+' lainnya.':'')+
+    '\n\n<i>Ketik /hutang untuk detail; /hutang pengingat off untuk menonaktifkan.</i>');
+  props.setProperty(key,'1');
+}
+function bfLoansSheet_(){
+  const ss=bfSS_();let sh=ss.getSheetByName('Loans');
+  if(sh){
+    const h=String(sh.getRange('A1').getValue());
+    if(h!=='ARCA / LOANS'&&h!=='BINBIN FINANCE / LOANS')
+      throw new Error('Sheet Loans sudah ada tetapi bukan milik Arca. Ubah namanya dulu.');
+  }
+  if(!sh){sh=ss.insertSheet('Loans');sh.getRange('A1').setValue('ARCA / LOANS');}
+  return sh;
+}
+function bfRefreshLoans_(rows){
+  const sh=bfLoansSheet_(),C=BF.palette,loans=bfLoans_(rows);
+  sh.getRange(1,1,Math.max(1000,sh.getLastRow()),8).clearContent();
+  sh.getRange('A1').setValue('ARCA / LOANS').setFontWeight('bold').setFontSize(16).setFontColor(C.navy);
+  const headers=['ID','Jenis','Nama','Nominal awal (Rp)','Sudah dibayar (Rp)','Sisa (Rp)','Tempo','Status'];
+  sh.getRange(3,1,1,8).setValues([headers]).setBackground(C.navy).setFontColor(C.white).setFontWeight('bold');
+  const data=Object.keys(loans.items).map(function(k){const x=loans.items[k];return [x.id,x.kind==='LoanBorrow'?'Utang':'Piutang',x.person,x.original,x.paid,x.remaining,x.due,x.remaining===0?'LUNAS':x.due&&x.due<bfDate_()?'TERLAMBAT':'AKTIF'];});
+  if(data.length)sh.getRange(4,1,data.length,8).setValues(data);
+  sh.getRange('D4:F').setNumberFormat(bfMoneyFmt_());sh.setFrozenRows(3);sh.setTabColor(C.gold);
+  [170,100,190,160,170,160,125,125].forEach(function(w,i){sh.setColumnWidth(i+1,w);});
+}

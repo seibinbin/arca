@@ -1,0 +1,11 @@
+{
+  "name": "arca",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Arca — Personal finance ledger, Telegram bot, and Mini App",
+  "scripts": {
+    "test": "node --test tests/arca.test.js",
+    "clasp:push": "npx @google/clasp push --force",
+    "clasp:deploy": "npx @google/clasp deploy"
+  }
+}
