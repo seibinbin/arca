@@ -218,7 +218,14 @@ function createHarness(opts) {
     ScriptApp: {
       getService: () => ({ getUrl: () => props.WEB_APP_URL }),
       getProjectTriggers: () => [],
-      newTrigger: () => ({ timeBased: () => ({ everyDays: () => ({ atHour: () => ({ create: () => {} }) }), onWeekDay: () => ({ atHour: () => ({ create: () => {} }) }) }) })
+      newTrigger: () => ({ timeBased: () => ({ everyMinutes: () => ({ create: () => {} }), everyDays: () => ({ atHour: () => ({ create: () => {} }) }), onWeekDay: () => ({ atHour: () => ({ create: () => {} }) }) }) })
+    },
+    GmailApp: {
+      _labels: {},
+      _threads: opts.gmailThreads || [],
+      getUserLabelByName(name) { return this._labels[name] || null; },
+      createLabel(name) { this._labels[name] = { name }; return this._labels[name]; },
+      search() { return this._threads; }
     }
   };
 
@@ -534,4 +541,283 @@ test('8. Investment plan carries unpaid previous month balance into cumulative c
   assert.equal(res.budget.invest.totalCovered, 50000);
   assert.equal(res.budget.invest.totalDue, 155500);
   assert.equal(res.budget.invest.dueAll, 155500);
+});
+
+test('9. Multi-pocket reconciliation via /sesuaikan (sum & labeled) and Mini App reconcile', () => {
+  const h = createHarness({ now: '2026-12-20T05:00:00Z' });
+  h.sendText('/saldoawal 1000000');
+  h.sendText('target emergency 1000000');
+  h.sendText('alokasi emergency 300000');
+
+  // Sum expression via bot
+  h.sendText('/sesuaikan 500k + 300k + 250k');
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).total, 1050000);
+
+  // Labeled pockets via bot
+  const reply = h.sendText('/sesuaikan wondr 500k, jago 350k, tunai 150k');
+  assert.match(reply.text, /wondr/i);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).total, 1000000);
+  assert.deepEqual(Array.from(h.ctx.bfGetPockets_().items.map((x) => x.name)), ['wondr', 'jago', 'tunai']);
+
+  // Mini App reconcile: diff != 0
+  const initData = h.signInitData(1001);
+  let res = h.callMini({
+    initData,
+    action: 'reconcile',
+    payload: { items: [{ name: 'wondr', amount: 600000 }, { name: 'Jago', amount: 400000 }, { name: 'Tunai', amount: 100000 }], reason: 'cek mingguan' }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.saldo.total, 1100000);
+  assert.equal(res.pockets.items.length, 3);
+
+  // Mini App reconcile: diff === 0 still saves snapshot
+  res = h.callMini({
+    initData,
+    action: 'reconcile',
+    payload: { items: [{ name: 'wondr', amount: 550000 }, { name: 'Jago', amount: 450000 }, { name: 'Tunai', amount: 100000 }] }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.saldo.total, 1100000);
+  assert.equal(res.toast, 'Saldo sudah cocok');
+  assert.equal(res.pockets.items[0].amount, 550000);
+
+  // Below reserved funds rejected
+  const fail = h.callMini({
+    initData,
+    action: 'reconcile',
+    payload: { items: [{ name: 'Tunai', amount: 100000 }] }
+  });
+  assert.equal(fail.ok, false);
+});
+
+test('10. Bank email parser handles Jago, wondr, BSI, Pluang deposit, Pluang USD ignore, Flip, and self-transfer', () => {
+  const h = createHarness({ now: '2026-12-20T09:00:00Z' });
+  const parse = (msg) => h.ctx.bfParseBankEmail_(msg);
+
+  // Jago QRIS with Acquirer Name: GoPay (MUST NOT be flagged selfTransfer!)
+  const jagoQris = parse({
+    id: 'm1',
+    from: 'Jago <noreply@jago.com>',
+    subject: 'Payment successful',
+    date: new Date('2026-12-20T08:15:00Z'),
+    body: `Hello BINTANG BERLIAN PRATAMA ,
+Thank you for trusting Jago! You have made a payment, and here are the details:
+Transaction Summary
+From
+109074408629
+To
+KEDAI CIREMAI 003, DEPOK
+9360091436477430362
+Amount
+Rp 10.000
+Transaction Date
+20 December 2026, 15:15 WIB
+Transaction Status
+Successful
+Acquirer Name
+GoPay`
+  });
+  assert.equal(jagoQris.ignore, false);
+  assert.equal(jagoQris.source, 'Jago');
+  assert.equal(jagoQris.kind, 'Expense');
+  assert.equal(jagoQris.amount, 10000);
+  assert.equal(jagoQris.desc, 'Kedai Ciremai 003');
+  assert.equal(jagoQris.at, '2026-12-20');
+  assert.equal(jagoQris.selfTransfer, false);
+
+  // wondr by BNI QRIS
+  const wondr = parse({
+    id: 'm2',
+    from: 'wondr by BNI <no-reply@bni.co.id>',
+    subject: 'Transaksi QRIS berhasil',
+    date: new Date('2026-12-18T15:14:12Z'),
+    body: `Terima kasih udah bertransaksi dengan wondr by BNI! Kamu baru aja bayar pakai QRIS dengan detail sebagai berikut:
+Penerima
+Warteg kharisma bahari...
+Sleman, 55281, ID
+Tanggal
+18 Des 2026
+Waktu
+22:14:12 WIB
+Nominal
+Rp13.000
+Total
+Rp13.000`
+  });
+  assert.equal(wondr.ignore, false);
+  assert.equal(wondr.source, 'wondr');
+  assert.equal(wondr.kind, 'Expense');
+  assert.equal(wondr.amount, 13000);
+  assert.equal(wondr.desc, 'Warteg kharisma bahari');
+  assert.equal(wondr.at, '2026-12-18');
+  assert.equal(wondr.selfTransfer, false);
+
+  // BSI Payroll (US comma thousands + 10-DEC-26)
+  const bsi = parse({
+    id: 'm3',
+    from: 'BSI <notifikasi@bankbsi.co.id>',
+    subject: 'Informasi Transaksi',
+    date: new Date('2026-12-10T01:00:00Z'),
+    body: `Anda menerima transfer uang pada rekening Anda, 7373860454 - Bank Syariah Indonesia.
+Tanggal Pembayaran
+10-DEC-26
+Jenis Transaksi
+Payroll
+Subject
+P261210080758580841C8C072171-PAYROLL NOVEMBER TIM BSI-Slip November 2026
+Rekening Pengirim
+7800087777 - BANK SYARIAH INDONESIA
+Nominal
+900,000.00
+Deskripsi
+Success`
+  });
+  assert.equal(bsi.ignore, false);
+  assert.equal(bsi.source, 'BSI');
+  assert.equal(bsi.kind, 'Income');
+  assert.equal(bsi.amount, 900000);
+  assert.equal(bsi.desc, 'Gajian BSI');
+  assert.equal(bsi.at, '2026-12-10');
+
+  // Jago -> PLUANG-KKI-DEPO -> InvestmentBuy
+  const jagoPluang = parse({
+    id: 'm4',
+    from: 'Jago <noreply@jago.com>',
+    subject: 'Payment successful',
+    date: new Date('2026-10-28T14:33:00Z'),
+    body: `Thank you for trusting Jago! You have made a payment, and here are the details:
+From
+101592944870
+To
+PLUANG-KKI-DEPO
+936008480000047895
+Amount
+Rp 46.870
+Transaction Date
+28 October 2026, 21:33 WIB
+Transaction Status
+Successful
+Acquirer Name
+XENDIT`
+  });
+  assert.equal(jagoPluang.ignore, false);
+  assert.equal(jagoPluang.kind, 'InvestmentBuy');
+  assert.equal(jagoPluang.amount, 46870);
+  assert.equal(jagoPluang.at, '2026-10-28');
+
+  // Pluang USD stock purchase -> ignored!
+  const pluangUsd = parse({
+    id: 'm5',
+    from: 'Pluang <noreply@pluang.com>',
+    subject: 'Konfirmasi Pembelian VOO',
+    date: new Date('2026-12-15T17:23:00Z'),
+    body: `Pembelian VOO kamu sebesar 0,016974649 saham sudah terkonfirmasi.
+Nomor Order
+14972615
+Tipe Order
+Market
+Status
+Selesai
+Tanggal
+Dec 16, 2026 00:23
+Aset
+VOO
+Nilai Pembelian
+$10,81`
+  });
+  assert.equal(pluangUsd.ignore, true);
+
+  // Flip transfer
+  const flip = parse({
+    id: 'm6',
+    from: 'Flip <no-reply@flip.id>',
+    subject: 'Transfer kamu berhasil',
+    date: new Date('2026-12-19T05:00:00Z'),
+    body: `Transfer berhasil!
+Penerima
+Warung Pak Budi
+Total Transfer
+Rp 25.000
+Tanggal Transaksi
+19 Des 2026`
+  });
+  assert.equal(flip.ignore, false);
+  assert.equal(flip.source, 'Flip');
+  assert.equal(flip.kind, 'Expense');
+  assert.equal(flip.amount, 25000);
+  assert.equal(flip.desc, 'Warung Pak Budi');
+
+  // Self-transfer (GoPay top-up in destination)
+  const topup = parse({
+    id: 'm7',
+    from: 'Jago <noreply@jago.com>',
+    subject: 'Payment successful',
+    date: new Date('2026-12-20T08:00:00Z'),
+    body: `Thank you for trusting Jago! You have made a payment:
+To
+GOPAY TOPUP
+Amount
+Rp 100.000
+Transaction Date
+20 December 2026
+Transaction Status
+Successful`
+  });
+  assert.equal(topup.ignore, false);
+  assert.equal(topup.selfTransfer, true);
+});
+
+test('11. syncGmail deduplicates messages within the same thread and handles 1-tap callbacks', () => {
+  const labeled = [];
+  const makeMsg = (id, subject, body, dateIso) => ({
+    getId: () => id,
+    getFrom: () => 'Jago <noreply@jago.com>',
+    getSubject: () => subject,
+    getPlainBody: () => body,
+    getBody: () => body,
+    getDate: () => new Date(dateIso)
+  });
+  const threads = [
+    {
+      addLabel: (lbl) => labeled.push(lbl.name),
+      getMessages: () => [
+        makeMsg('gm-1', 'Payment successful', 'Thank you for trusting Jago! You have made a payment:\nTo\nKOPI KENANGAN\nAmount\nRp 25.000\nTransaction Date\n20 December 2026\nTransaction Status\nSuccessful', '2026-12-20T04:00:00Z'),
+        makeMsg('gm-2', 'Payment successful', 'Thank you for trusting Jago! You have made a payment:\nTo\nPLUANG-KKI-DEPO\nAmount\nRp 50.000\nTransaction Date\n20 December 2026\nTransaction Status\nSuccessful', '2026-12-20T04:05:00Z')
+      ]
+    }
+  ];
+
+  const h = createHarness({
+    now: '2026-12-20T05:00:00Z',
+    props: { BF_GMAIL_SINCE: String(new Date('2026-12-20T00:00:00Z').getTime()) },
+    gmailThreads: threads
+  });
+  h.sendText('/saldoawal 1000000');
+
+  const r1 = h.ctx.syncGmail();
+  assert.equal(r1.sent, 2);
+  assert.deepEqual(labeled, ['Arca/Processed']);
+
+  // Second run deduplicates both message IDs
+  const r2 = h.ctx.syncGmail();
+  assert.equal(r2.sent, 0);
+
+  // Confirm card 1 as Wants, card 2 as InvestmentBuy
+  const kopiCard = h.sentMessages.filter((m) => /Kopi Kenangan/i.test(m.text))[0];
+  const pluangCard = h.sentMessages.filter((m) => /Pluang/i.test(m.text))[0];
+  assert.ok(kopiCard && pluangCard);
+
+  const cbWants = kopiCard.reply_markup.inline_keyboard[0][1].callback_data;
+  const cbInvest = pluangCard.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.ok(cbWants.endsWith(':w'));
+  assert.ok(cbInvest.endsWith(':v'));
+
+  h.clickCallback(cbWants);
+  h.clickCallback(cbInvest);
+
+  const acc = h.ctx.bfAccounts_(h.ctx.bfAll_());
+  assert.equal(acc.total, 925000); // 1,000,000 - 25,000 - 50,000
+  const eff = h.ctx.bfEffective_(h.ctx.bfAll_());
+  assert.equal(eff.filter((x) => x.kind === 'Expense' && x.category === 'Wants' && x.amount === 25000).length, 1);
+  assert.equal(eff.filter((x) => x.kind === 'InvestmentBuy' && x.amount === 50000).length, 1);
 });

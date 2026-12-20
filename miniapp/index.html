@@ -58,6 +58,11 @@ h2{font-size:17px}h3{font-size:15px}
 .hero::after{content:'';position:absolute;inset:0;background:linear-gradient(135deg,rgba(255,255,255,.14) 0%,rgba(255,255,255,0) 45%,rgba(12,12,12,.25) 100%);pointer-events:none}
 .hero>*{position:relative;z-index:1}
 .glass-pill{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px;border-radius:999px;background:rgba(12,12,12,.45);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.18);font-size:12px;font-weight:600;color:#FFFFFF}
+button.glass-pill{cursor:pointer;transition:background .15s ease,transform .12s ease}
+button.glass-pill:active{transform:scale(.96);background:rgba(12,12,12,.62)}
+.pocket-row{display:grid;grid-template-columns:1fr 1.15fr 34px;gap:8px;align-items:center}
+.pocket-del{width:34px;height:44px;border-radius:12px;border:1px solid var(--border);background:var(--surface2);color:var(--muted);font-size:16px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.pocket-del:active{color:var(--danger)}
 .circles{display:inline-flex;align-items:center}
 .circles span{width:18px;height:18px;border-radius:999px;background:rgba(255,255,255,.32);border:1px solid rgba(255,255,255,.35)}
 .circles span:last-child{margin-left:-7px;background:rgba(255,255,255,.55)}
@@ -243,6 +248,10 @@ var DEMO_STATE={
     {id:'6',type:'utang',person:'Sinta',remaining:50000,original:50000,due:'2026-10-20',overdue:true}],
   trend:[{month:'2026-05',income:1800000,spent:1250000},{month:'2026-06',income:1900000,spent:1400000},{month:'2026-07',income:1700000,spent:1550000},
     {month:'2026-08',income:2100000,spent:1300000},{month:'2026-09',income:1800000,spent:1000000},{month:'2026-10',income:2000000,spent:732000}],
+  pockets:{updatedAt:'2026-10-28 08:10',items:[
+    {name:'wondr',amount:500000},{name:'Jago',amount:426500},{name:'BSI',amount:250000},
+    {name:'DANA',amount:100000},{name:'GoPay',amount:50000},{name:'ShopeePay',amount:0},{name:'Tunai',amount:100000}
+  ]},
   nextId:521425050
 };
 
@@ -380,7 +389,8 @@ function demoBuild(month){
         carryIn:0,totalPlan:pl[3],totalCovered:Math.min(pl[3],investCov),totalDue:Math.max(0,pl[3]-investCov)}},
     attention:{count:unc.length,total:unc.reduce(function(n,r){return n+r.amount;},0)},
     uncategorized:unc,recent:tx.slice(0,8),transactions:tx.slice(),funds:DEMO_STATE.funds.map(function(f){return Object.assign({},f);}),
-    loans:DEMO_STATE.loans.map(function(l){return Object.assign({},l);}),trend:tr
+    loans:DEMO_STATE.loans.map(function(l){return Object.assign({},l);}),trend:tr,
+    pockets:{updatedAt:DEMO_STATE.pockets.updatedAt,items:DEMO_STATE.pockets.items.map(function(x){return Object.assign({},x);})}
   };
 }
 function demoMutate(action,p,month){
@@ -469,6 +479,20 @@ function demoMutate(action,p,month){
   if(action==='ratio'){
     DEMO_STATE.ratio=p.ratio.map(Number);
     return Object.assign(demoBuild(month),{toast:'Rasio '+DEMO_STATE.ratio.join('/')+' disimpan'});
+  }
+  if(action==='reconcile'){
+    var items=(p.items||[]).map(function(x){return {name:String(x.name||'').trim(),amount:Math.max(0,Number(x.amount)||0)};}).filter(function(x){return !!x.name;});
+    if(!items.length)throw new Error('Daftar kantong kosong.');
+    var tot=items.reduce(function(n,x){return n+x.amount;},0);
+    if(tot<reserved)throw new Error('Saldo asli lebih kecil dari total Funds.');
+    var diff=tot-DEMO_STATE.total;
+    DEMO_STATE.pockets={updatedAt:DEMO_STATE.today+' 12:00',items:items};
+    if(diff!==0){
+      DEMO_STATE.total=tot;
+      DEMO_STATE.tx.unshift(dtx(id,at,'Penyesuaian: '+(p.reason||'cek saldo kantong'),diff,'BalanceAdjustment','Balance'));
+      return Object.assign(demoBuild(month),{toast:'Saldo disesuaikan ('+(diff>0?'+':'-')+rp(Math.abs(diff))+')'});
+    }
+    return Object.assign(demoBuild(month),{toast:'Saldo sudah cocok'});
   }
   throw new Error('Aksi tidak dikenali.');
 }
@@ -587,7 +611,7 @@ function renderHome(d){
   if(!s.hasOpening){
     return h+'<section class="card center"><h2>Belum ada saldo awal</h2><p class="small muted">Kirim <code>/saldoawal 1500000</code> di chat bot untuk mulai mencatat.</p></section>';
   }
-  h+='<section class="hero" aria-label="Saldo"><div class="row"><span class="glass-pill">Kas Utama</span><span class="circles" aria-hidden="true"><span></span><span></span></span></div>'+
+  h+='<section class="hero" aria-label="Saldo"><div class="row"><span class="glass-pill">Kas Utama</span><button type="button" class="glass-pill" data-open="reconcile">Sesuaikan</button></div>'+
     '<div class="stack" style="gap:4px"><span class="hero-lbl">Total saldo</span><div class="row" style="align-items:center"><span class="hero-bal num">'+mask(rp(s.total))+'</span>'+
     '<button type="button" class="eye-btn" data-act="toggle-eye" aria-label="Sembunyikan saldo">'+(state.hideBal?IC.eyeOff:IC.eye)+'</button></div></div>'+
     '<div class="grid2"><div class="stack" style="gap:2px"><span class="hero-lbl">Bebas</span><span class="hero-sub num">'+mask(rp(s.free))+'</span></div>'+
@@ -1048,6 +1072,80 @@ function openRatioSheet(){
   });
 }
 
+function openReconcileSheet(){
+  var recorded=state.home.saldo.total;
+  var src=(state.home.pockets&&state.home.pockets.items&&state.home.pockets.items.length)
+    ?state.home.pockets.items.map(function(x){return {name:x.name,raw:x.amount?String(x.amount):'0'};})
+    :['wondr','Jago','BSI','DANA','GoPay','ShopeePay','Tunai'].map(function(n){return {name:n,raw:'0'};});
+  openSheet('<div class="row"><h2>Sesuaikan Saldo</h2>'+(state.home.pockets&&state.home.pockets.updatedAt?'<span class="small muted">'+esc(state.home.pockets.updatedAt.slice(5,16))+'</span>':'')+'</div>'+
+    '<div class="card stack" style="gap:8px">'+
+      '<div class="row"><span class="small muted">Total asli</span><strong class="num" id="rcTotal" style="font-size:20px">'+rp(0)+'</strong></div>'+
+      '<div class="row"><span class="small muted">Tercatat di Arca</span><span class="num small muted">'+rp(recorded)+'</span></div>'+
+      '<div class="row"><span class="small muted">Selisih</span><strong class="num" id="rcDiff" style="font-size:14px">—</strong></div>'+
+    '</div>'+
+    '<form id="rcForm" class="stack" style="gap:10px">'+
+      '<div id="rcRows" class="stack" style="gap:8px"></div>'+
+      '<button type="button" class="btn secondary" id="rcAdd">+ Tambah kantong</button>'+
+      '<div class="field"><label>Catatan (opsional)</label><input class="inp" id="rcReason" placeholder="cth. cek saldo mingguan"></div>'+
+      '<button type="submit" class="btn" id="rcSubmit">Simpan &amp; Sesuaikan</button>'+
+    '</form>');
+  var rowsEl=document.getElementById('rcRows');
+  var totalEl=document.getElementById('rcTotal');
+  var diffEl=document.getElementById('rcDiff');
+  var submitBtn=document.getElementById('rcSubmit');
+  function rowHtml(item){
+    return '<div class="pocket-row">'+
+      '<input class="inp" data-pname value="'+esc(item.name)+'" placeholder="Nama kantong">'+
+      '<input class="inp num" data-pamt value="'+esc(item.raw)+'" placeholder="0 atau 500k" inputmode="text">'+
+      '<button type="button" class="pocket-del" data-pdel aria-label="Hapus kantong">&times;</button></div>';
+  }
+  function recalc(){
+    var sum=0;
+    rowsEl.querySelectorAll('[data-pamt]').forEach(function(inp){
+      var v=String(inp.value||'').trim();
+      var n=v?parseInputAmount(v):0;
+      if(n!==null&&n>0)sum+=n;
+    });
+    var diff=sum-recorded;
+    totalEl.textContent=rp(sum);
+    if(diff===0){diffEl.textContent='Cocok';diffEl.className='num pos';submitBtn.textContent='Simpan Snapshot';}
+    else{diffEl.textContent=rpSigned(diff);diffEl.className='num '+(diff>0?'pos':'neg');submitBtn.textContent='Simpan & Sesuaikan';}
+  }
+  rowsEl.innerHTML=src.map(rowHtml).join('');
+  recalc();
+  rowsEl.addEventListener('input',recalc);
+  rowsEl.addEventListener('click',function(ev){
+    var del=ev.target.closest('[data-pdel]');
+    if(!del)return;
+    var row=del.closest('.pocket-row');
+    if(rowsEl.querySelectorAll('.pocket-row').length<=1){toast('Minimal 1 kantong.');return;}
+    row.remove();recalc();
+  });
+  document.getElementById('rcAdd').addEventListener('click',function(){
+    var div=document.createElement('div');
+    div.innerHTML=rowHtml({name:'',raw:'0'});
+    rowsEl.appendChild(div.firstChild);
+    var last=rowsEl.lastElementChild.querySelector('[data-pname]');
+    if(last)last.focus();
+  });
+  document.getElementById('rcForm').addEventListener('submit',function(ev){
+    ev.preventDefault();
+    var items=[],bad=null;
+    rowsEl.querySelectorAll('.pocket-row').forEach(function(row){
+      var name=String(row.querySelector('[data-pname]').value||'').trim();
+      var raw=String(row.querySelector('[data-pamt]').value||'').trim();
+      if(!name&&(!raw||raw==='0'))return;
+      if(!name){bad='Nama kantong wajib diisi.';return;}
+      var amt=raw?parseInputAmount(raw):0;
+      if(amt===null||amt<0){bad='Nominal "'+name+'" tidak valid.';return;}
+      items.push({name:name,amount:amt});
+    });
+    if(bad){toast(bad);return;}
+    if(!items.length){toast('Isi minimal 1 kantong.');return;}
+    runMutation('reconcile',{items:items,reason:String(document.getElementById('rcReason').value||'').trim()});
+  });
+}
+
 /* ---------- render & events ---------- */
 function renderSkeleton(){
   return '<div class="sk" style="height:36px;width:140px"></div><div class="sk" style="height:200px;border-radius:24px"></div><div class="sk" style="height:76px"></div><div class="sk" style="height:240px"></div>';
@@ -1122,6 +1220,7 @@ screen.addEventListener('click',function(ev){
     else if(w==='loan')openLoanCreateSheet();
     else if(w==='fund-create')openFundCreateSheet();
     else if(w==='ratio')openRatioSheet();
+    else if(w==='reconcile')openReconcileSheet();
     return;
   }
   var subO=ev.target.closest('[data-sub-open]');

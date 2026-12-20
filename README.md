@@ -73,5 +73,30 @@ Setelah workflow `Deploy Arca` selesai hijau:
 2. Di **Google Apps Script → Project Settings → Script Properties**, ubah `MINIAPP_URL` ke URL GitHub Pages baru tersebut (tanpa `?` atau `#`).
 3. Jalankan fungsi berikut sekali dari editor Apps Script:
    - `activateMiniApp()` — memperbarui tombol **Dashboard** di bot Telegram.
-   - `setupCommands()` — memperbarui daftar perintah `/` (termasuk `/hapusfund`).
+   - `setupCommands()` — memperbarui daftar perintah `/` (termasuk `/hapusfund` dan `/cekemail`).
    - `refreshDashboard()` — memperbarui header sheet menjadi `ARCA` (sheet `BINBIN FINANCE` lama tetap dikenali otomatis).
+
+---
+
+## Fitur v2.1.0: Auto-Baca Gmail & Rekonsiliasi Per Kantong
+
+### 1. Rekonsiliasi Saldo Per Kantong + Snapshot
+- **Mini App**: tap tombol **`Sesuaikan`** di kartu **Kas Utama** (Ringkasan). Daftar kantongmu (`wondr`, `Jago`, `BSI`, `DANA`, `GoPay`, `ShopeePay`, `Tunai`, dll.) tersimpan dengan nilai terakhir, dijumlahkan otomatis beserta selisihnya.
+- **Bot Telegram**:
+  - `/sesuaikan wondr 500k, jago 350k, tunai 100k` *(menjumlahkan + simpan snapshot)*
+  - `/sesuaikan 500k + 300k + 125.500` *(penjumlahan cepat tanpa kalkulator)*
+  - `/sesuaikan 1.500.000 alasan koreksi` *(format lama tetap didukung)*
+
+### 2. Aktivasi Auto-Baca Email Transaksi Gmail (wondr, Jago, BSI, Flip, Deposit Pluang)
+1. Buka **Editor Apps Script** → pilih fungsi **`setupGmailSync`** → klik **Run**.
+2. Setujui izin **Gmail** (`GmailApp`) saat popup otorisasi Google muncul.
+3. Trigger otomatis berjalan **tiap 10 menit**, menandai email yang sudah diproses dengan label `Arca/Processed`, dan mengirim **kartu konfirmasi 1-tap** ke Telegram (`Needs` / `Wants` / `Pemasukan` / `Setor Investasi` / `Abaikan`).
+   - Deposit Rupiah ke Pluang (`PLUANG-KKI-DEPO`) dideteksi sebagai **Setor Investasi**.
+   - Email pembelian saham/ETF USD dari Pluang diabaikan agar tidak terhitung dobel.
+   - Untuk cek manual kapan saja, ketik **`/cekemail`** di chat bot.
+   - Untuk mematikan trigger sementara, jalankan **`disableGmailSync()`**.
+
+### 3. Opsional: Auto-Forward dari Gmail Ke-2
+Jika ada rekening/e-wallet yang memakai akun Gmail ke-2 dan tidak ingin memindahkan emailnya:
+1. Di **Gmail akun ke-2**, buka **Settings → Forwarding and POP/IMAP → Add a forwarding address** → masukkan Gmail akun ke-1 lalu konfirmasi.
+2. Buat **Filter** untuk pengirim bank (`from:(jago.com OR bni.co.id OR bankbsi.co.id OR flip.id)`) → centang **Forward it to** Gmail akun ke-1 (opsional: *Skip the Inbox* + *Apply label*).
