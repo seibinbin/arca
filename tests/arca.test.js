@@ -821,3 +821,34 @@ test('11. syncGmail deduplicates messages within the same thread and handles 1-t
   assert.equal(eff.filter((x) => x.kind === 'Expense' && x.category === 'Wants' && x.amount === 25000).length, 1);
   assert.equal(eff.filter((x) => x.kind === 'InvestmentBuy' && x.amount === 50000).length, 1);
 });
+
+test('12. Simplified debt commands and minimalist emoji-free bot responses', () => {
+  const h = createHarness({ now: '2026-12-20T05:00:00Z' });
+  h.sendText('/saldoawal 500000');
+
+  // 1. pinjem 10k iqbal (LoanBorrow)
+  let r = h.sendText('pinjem 10k iqbal');
+  assert.match(r.text, /Utang dicatat/);
+  assert.match(r.text, /Iqbal/);
+  assert.doesNotMatch(r.text, /[✅🤝⚠️◈✦]/);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).total, 510000);
+
+  // 2. balikin 10k iqbal (LoanRepay -> Lunas)
+  r = h.sendText('balikin 10k iqbal');
+  assert.match(r.text, /Utang dibayar/);
+  assert.match(r.text, /Lunas/);
+  assert.doesNotMatch(r.text, /[✅🤝⚠️]/);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).total, 500000);
+
+  // 3. iqbal pinjem 10k tempo 25 des 2026 (LoanLend)
+  r = h.sendText('iqbal pinjem 10k tempo 25 des 2026');
+  assert.match(r.text, /Piutang dicatat/);
+  assert.match(r.text, /2026-12-25/);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).total, 490000);
+
+  // 4. iqbal balikin 10k (LoanCollect -> Lunas)
+  r = h.sendText('iqbal balikin 10k');
+  assert.match(r.text, /Piutang kembali/);
+  assert.match(r.text, /Lunas/);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).total, 500000);
+});
