@@ -1,14 +1,14 @@
-/** Arca v2.1.0 — Google Apps Script. All .gs files share one global scope.
+/** Arca v2.2.0 — Google Apps Script. All .gs files share one global scope.
  * - Rebrand ke Arca dengan kompatibilitas penuh terhadap sheet Transactions/Dashboard/Analytics/Loans lama.
  * - Single-pass index (bfIndex_) agar kalkulasi ledger cepat meski baris ribuan.
  * - Siklus sinking fund lengkap: event FundClose + command `hapus fund <nama>` / `/hapusfund <nama>`.
  * - Edit, kategorikan, subkategori, & batal berdasarkan deskripsi (tanpa wajib hafal #ID) + inline picker.
- * - Aturan otomatis (/aturan) ikut mengingat subkategori + kamus kata kunci Indonesia yang diperluas.
+ * - Aturan otomatis (/aturan) ikut mengingat alias merchant, kategori, & subkategori + kamus QRIS Indonesia.
  * - Rekonsiliasi saldo per kantong + snapshot (Mini App & /sesuaikan).
- * - Auto-baca email transaksi Gmail (wondr, Jago, BSI, Flip, deposit Pluang) -> konfirmasi 1-tap Telegram.
+ * - Auto-baca email transaksi Gmail (wondr, Jago, BSI, Flip, deposit Pluang) -> konfirmasi 1-tap & balas kartu Telegram.
  * Format kolom sheet Transactions (A:M) tidak berubah. */
 const BF = {
-  name:'Arca', version:'2.1.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:2,
+  name:'Arca', version:'2.2.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:2,
   analytics:'Analytics', help:'README', defaultAccount:'Utama',
   headers:['Tanggal','Deskripsi','Nominal (Rp)','Kategori','Update ID','Jenis','Fund','Status','Akun','Subkategori','Tujuan','Meta JSON','Tanggal Efektif'],
   categories:['Needs','Wants','Uncategorized'],
@@ -290,25 +290,25 @@ function bfAllStats_(rowsOrIdx){
 }
 function bfSub_(desc){
   const s=String(desc||'').toLowerCase();
-  if(/\b(makan|nasi|sarapan|kopi|minum|restoran|warung|snack|jajan|ayam|es teh|gofood|grabfood|shopeefood|bakso|mie|soto|sate|warteg|galon|boba|starbucks|fore|kenangan|cafe|kafe)\b/.test(s))return 'Food & Drink';
-  if(/\b(bensin|parkir|ojek|gojek|grab|transport|motor|kereta|bus|ojol|tol|servis|tambal|oli)\b/.test(s))return 'Transport';
-  if(/\b(game|games|stik|controller|steam|film|bioskop|hiburan|nongkrong|konser|netflix|spotify|novel|liburan)\b/.test(s))return 'Entertainment';
+  if(/\b(makan|nasi|sarapan|kopi|minum|restoran|resto|warung|warteg|kedai|rumah makan|rm|depot|warmindo|burjo|angkringan|kantin|catering|snack|jajan|ayam|geprek|pecel|lalapan|penyet|padang|bubur|nasgor|nasi uduk|nasi kuning|es teh|gofood|grabfood|shopeefood|bakso|mie|soto|sate|galon|boba|starbucks|fore|kenangan|cafe|kafe|coffee|bakery|roti|martabak|dimsum|sushi|ramen|es krim|gelato|kfc|mcd|hokben|mixue|chatime|janji jiwa|tuku|point coffee|familymart|lawson)\b/.test(s))return 'Food & Drink';
+  if(/\b(bensin|spbu|pertamina|shell|vivo|bp|parkir|parkiran|ojek|gojek|grab|bluebird|transport|motor|kereta|krl|kai|mrt|lrt|transjakarta|whoosh|bus|ojol|tol|servis|tambal|oli|bengkel|cuci motor|cuci mobil)\b/.test(s))return 'Transport';
+  if(/\b(game|games|stik|controller|steam|playstation|nintendo|film|bioskop|xxi|cgv|cinepolis|hiburan|nongkrong|konser|karaoke|billiard|bowling|timezone|netflix|spotify|youtube|disney|viu|vidio|novel|liburan)\b/.test(s))return 'Entertainment';
   if(/\b(buku|kuliah|kursus|sekolah|fotokopi|pendidikan)\b/.test(s))return 'Education';
-  if(/\b(listrik|air|pulsa|internet|wifi|tagihan|langganan|kos|kost|kontrakan|token|pln|pdam|indihome|kuota|bpjs)\b/.test(s))return 'Bills';
-  if(/\b(obat|dokter|apotek|kesehatan|klinik|vitamin)\b/.test(s))return 'Health';
-  if(/\b(laundry|barber|potong rambut|skincare|gym)\b/.test(s))return 'Personal';
-  if(/\b(belanja|baju|sepatu|sabun|shampoo|barang|indomaret|alfamart|shopee|tokopedia)\b/.test(s))return 'Shopping';
+  if(/\b(listrik|air|pulsa|internet|wifi|tagihan|langganan|kos|kost|kontrakan|token|pln|pdam|indihome|biznet|myrepublic|firstmedia|telkomsel|xl|indosat|by\.u|smartfren|kuota|bpjs|pajak|iuran)\b/.test(s))return 'Bills';
+  if(/\b(obat|dokter|apotek|kimia farma|k24|guardian|watsons|halodoc|alodokter|kesehatan|klinik|puskesmas|rumah sakit|fisioterapi|vitamin)\b/.test(s))return 'Health';
+  if(/\b(laundry|barber|potong rambut|cukur|pangkas|salon|spa|skincare|gym|fitness|pilates)\b/.test(s))return 'Personal';
+  if(/\b(belanja|baju|sepatu|sabun|shampoo|barang|indomaret|alfamart|alfamidi|superindo|hypermart|transmart|supermarket|minimarket|mr diy|miniso|uniqlo|h&m|zara|ace hardware|azko|ikea|gramedia|toko|shopee|tokopedia|blibli|lazada|tiktok shop)\b/.test(s))return 'Shopping';
   return 'Other';
 }
 function bfCat_(desc){
   const s=String(desc||'').toLowerCase();
-  if(/\b(game|games|nongkrong|kopi|cafe|kafe|bioskop|film|hiburan|controller|stik|topup game|liburan|novel|konser|steam|gofood|grabfood|shopeefood|boba|starbucks|fore|kenangan|netflix|spotify|shopee|tokopedia|gym)\b/.test(s))return 'Wants';
-  if(/\b(makan|sarapan|siang|malam|nasi|bensin|transport|parkir|sabun|listrik|pulsa|air|minum|obat|buku|sekolah|kuliah|fotokopi|internet|wifi|bakso|mie|soto|sate|warteg|galon|ojol|tol|servis|tambal|oli|kos|kost|kontrakan|token|pln|pdam|indihome|kuota|bpjs|laundry|klinik|vitamin)\b/.test(s))return 'Needs';
+  if(/\b(game|games|nongkrong|kopi|cafe|kafe|coffee|bioskop|xxi|cgv|cinepolis|film|hiburan|controller|stik|topup game|liburan|novel|konser|karaoke|billiard|bowling|timezone|steam|playstation|nintendo|gofood|grabfood|shopeefood|boba|starbucks|fore|kenangan|kfc|mcd|hokben|mixue|chatime|janji jiwa|tuku|point coffee|bakery|martabak|dimsum|sushi|ramen|es krim|gelato|netflix|spotify|youtube|disney|viu|vidio|shopee|tokopedia|blibli|lazada|tiktok shop|mr diy|miniso|uniqlo|h&m|zara|gramedia|salon|spa|gym|fitness|pilates)\b/.test(s))return 'Wants';
+  if(/\b(makan|sarapan|siang|malam|nasi|kedai|rumah makan|rm|depot|warmindo|burjo|angkringan|kantin|geprek|pecel|lalapan|penyet|padang|bubur|nasgor|nasi uduk|nasi kuning|bensin|spbu|pertamina|shell|vivo|bp|transport|parkir|parkiran|krl|kai|mrt|lrt|transjakarta|bengkel|sabun|listrik|pulsa|air|minum|obat|apotek|kimia farma|k24|puskesmas|rumah sakit|buku|sekolah|kuliah|fotokopi|internet|wifi|bakso|mie|soto|sate|warteg|galon|ojol|tol|servis|tambal|oli|kos|kost|kontrakan|token|pln|pdam|indihome|biznet|myrepublic|firstmedia|telkomsel|xl|indosat|by\.u|smartfren|kuota|bpjs|pajak|iuran|laundry|klinik|vitamin)\b/.test(s))return 'Needs';
   return 'Uncategorized';
 }
 function bfRuleKey_(s){return bfName_(s).replace(/[.,;:!?]+$/,'');}
-/** Aturan kategori & subkategori milik pengguna, dibangun ulang dari ledger.
- *  Setiap entri: { key, category: 'Needs'|'Wants'|'', subcategory: string, id }. */
+/** Aturan kategori, subkategori, & alias merchant milik pengguna, dibangun ulang dari ledger.
+ *  Setiap entri: { key, category: 'Needs'|'Wants'|'', subcategory: string, alias: string, id }. */
 function bfRules_(rows){
   const canceled=bfCanceledMap_(rows),rules={},byId={};
   rows.forEach(function(r){byId[r.id]=r;});
@@ -316,6 +316,7 @@ function bfRules_(rows){
     if(r.status==='Undone'||canceled[r.id])return;
     let rule=null;
     if(r.kind==='CategoryRule')rule=r.meta;
+    else if(r.kind==='Expense'&&r.meta&&r.meta.rule)rule=r.meta.rule;
     else if(r.kind==='Correction'){
       const t=byId[String(r.meta.ref)],patch=r.meta.patch||{};
       if(r.meta.rule)rule=r.meta.rule;
@@ -325,9 +326,10 @@ function bfRules_(rows){
     const key=bfRuleKey_(rule.key);
     const cat=(rule.category==='Needs'||rule.category==='Wants')?rule.category:'';
     const sub=bfClean_(rule.subcategory||'');
-    if(!cat&&!sub){delete rules[key];return;}
-    const prev=rules[key]||{key:key,category:'',subcategory:'',id:r.id};
-    rules[key]={key:key,category:cat||prev.category,subcategory:sub||prev.subcategory,id:r.id};
+    const alias=bfClean_(rule.alias||'');
+    if(!cat&&!sub&&!alias){delete rules[key];return;}
+    const prev=rules[key]||{key:key,category:'',subcategory:'',alias:'',id:r.id};
+    rules[key]={key:key,category:cat||prev.category,subcategory:sub||prev.subcategory,alias:alias||prev.alias,id:r.id};
   });
   return rules;
 }
@@ -717,8 +719,10 @@ function bfAdjustCommand_(p,rows){
 function bfSetCategoryTarget_(rows,original,category){
   const label=bfHtml_(bfShort_(original.desc,40))+' ('+bfRp_(original.amount)+')';
   if(original.category===category)return {events:[],text:label+' sudah '+category+'.'};
-  const out=bfCorrect_(original,{category:category},rows);
-  out.text='<b>Diperbarui</b>\n'+label+' → <b>'+category+'</b>'+bfRuleNote_(rows,original,category);
+  const mKey=original.kind==='Expense'&&original.meta&&original.meta.merchantKey?bfRuleKey_(original.meta.merchantKey):'';
+  const rule=mKey?{key:mKey,category:category}:null;
+  const out=bfCorrect_(original,{category:category},rows,rule);
+  out.text='<b>Diperbarui</b>\n'+label+' → <b>'+category+'</b>'+(rule?'\n<i>Aturan "'+bfHtml_(mKey)+'" → '+category+' disimpan</i>':bfRuleNote_(rows,original,category));
   return out;
 }
 function bfSetCategoryCommand_(rows,query,category){
@@ -739,7 +743,8 @@ function bfCanonicalSub_(raw){
 }
 function bfSubTarget_(rows,target,name){
   const patch={subcategory:name};
-  const rule=target.kind==='Expense'?{key:bfRuleKey_(target.desc),subcategory:name}:null;
+  const key=(target.meta&&target.meta.merchantKey)||bfRuleKey_(target.desc);
+  const rule=target.kind==='Expense'?{key:key,subcategory:name}:null;
   const out=bfCorrect_(target,patch,rows,rule);
   out.text='<b>Subkategori diperbarui</b>\n'+bfHtml_(bfShort_(target.desc,40))+' · <b>'+bfHtml_(name)+'</b>'+
     (rule?'\n<i>Aturan "'+bfHtml_(rule.key)+'" disimpan</i>':'');
@@ -857,14 +862,14 @@ function bfRuleCommand_(p,rows){
   const rules=bfRules_(rows),keys=Object.keys(rules).sort();
   if(!p||/^list$/i.test(p))return {text:'<b>Aturan</b>\n'+
     (keys.length?keys.map(function(k){
-      const r=rules[k],parts=[r.category?('<b>'+r.category+'</b>'):'',r.subcategory?bfHtml_(r.subcategory):''].filter(Boolean);
+      const r=rules[k],parts=[r.alias?('"'+bfHtml_(r.alias)+'"'):'',r.category?('<b>'+r.category+'</b>'):'',r.subcategory?bfHtml_(r.subcategory):''].filter(Boolean);
       return '• '+bfHtml_(k)+' → '+parts.join(' · ');
     }).join('\n'):'Belum ada aturan.')+
     '\n\n<code>/aturan tambal ban needs</code>\n<code>/aturan hapus tambal ban</code>'};
   let m=p.match(/^hapus\s+(.+)$/i);
   if(m){
     const key=bfRuleKey_(m[1]);bfAssert_(!!rules[key],'Aturan "'+key+'" tidak ada. Lihat /aturan.');
-    return bfResult_([bfNew_('CategoryRule','Hapus aturan: '+key,0,{meta:{key:key,category:'',subcategory:''}})],rows,
+    return bfResult_([bfNew_('CategoryRule','Hapus aturan: '+key,0,{meta:{key:key,category:'',subcategory:'',alias:''}})],rows,
       '<b>Aturan dihapus</b>\n'+bfHtml_(key));
   }
   m=p.match(/^(.+?)\s+(needs|wants)$/i);
@@ -886,7 +891,7 @@ function bfCategoryKeyboard_(events,updateId){
 function bfCategoryButton_(rows,txId,category){
   const target=bfIndex_(rows).effective.filter(function(r){return r.id===txId&&r.kind==='Expense';})[0];
   bfAssert_(!!target,'Transaksi #'+txId+' sudah dibatalkan atau tidak ditemukan.');
-  const key=bfRuleKey_(target.desc),rule=bfRules_(rows)[key],label=bfShort_(target.desc,22)+' → '+category;
+  const key=(target.meta&&target.meta.merchantKey)||bfRuleKey_(target.desc),rule=bfRules_(rows)[key],label=bfShort_(target.desc,22)+' → '+category;
   if(target.category===category&&rule&&rule.category===category)return {events:[],toast:'Sudah '+category+'.',label:label};
   const ev=bfNew_('Correction','Koreksi #'+target.id,0,{meta:{ref:target.id,patch:{category:category},rule:{key:key,category:category}}});
   return {events:[ev],label:label,
@@ -1714,10 +1719,18 @@ function bfMiniWrite_(rows,action,p){
     }
     bfAssert_(Object.keys(patch).length>0,'Tidak ada perubahan.');
     let rule=null;
-    if(target.kind==='Expense'&&p.saveRule!==false&&(patch.category==='Needs'||patch.category==='Wants'||patch.subcategory)){
-      rule={key:bfRuleKey_(patch.desc!==undefined?patch.desc:target.desc)};
-      if(patch.category==='Needs'||patch.category==='Wants')rule.category=patch.category;
-      if(patch.subcategory)rule.subcategory=patch.subcategory;
+    const mKey=target.meta&&target.meta.merchantKey?bfRuleKey_(target.meta.merchantKey):'';
+    if(target.kind==='Expense'&&p.saveRule!==false){
+      if(mKey&&(patch.desc!==undefined||patch.category==='Needs'||patch.category==='Wants'||patch.subcategory)){
+        rule={key:mKey};
+        if(patch.desc!==undefined)rule.alias=patch.desc;
+        if(patch.category==='Needs'||patch.category==='Wants')rule.category=patch.category;
+        if(patch.subcategory)rule.subcategory=patch.subcategory;
+      } else if(patch.category==='Needs'||patch.category==='Wants'||patch.subcategory){
+        rule={key:bfRuleKey_(patch.desc!==undefined?patch.desc:target.desc)};
+        if(patch.category==='Needs'||patch.category==='Wants')rule.category=patch.category;
+        if(patch.subcategory)rule.subcategory=patch.subcategory;
+      }
     }
     const meta={ref:target.id,patch:patch};
     if(rule)meta.rule=rule;
@@ -1862,7 +1875,8 @@ function doPost(e){
       if(text.charAt(0)==='/')output=bfCommand_(text,rows,chat);
       else {
         const singleLine=!/\n/.test(rawText);
-        const specialReply=singleLine?(bfCloseFundMessage_(text,rows)||bfLoanMessage_(text,rows,chat)):null;
+        const gmailReply=singleLine?bfGmailReplyMessage_(msg,rows,id):null;
+        const specialReply=gmailReply||(singleLine?(bfCloseFundMessage_(text,rows)||bfLoanMessage_(text,rows,chat)):null);
         if(specialReply){output=specialReply;} else {
           const events=bfNewEvents_(rawText,rows);
           const later=bfApply_(rows,events),monthly=bfBudget_(later,bfMonth_());
@@ -1891,7 +1905,14 @@ function doPost(e){
         bfCheckState_(bfApply_(rows,output.events));
         bfAppend_(output.events,id);changed=true;
       }
+      if(output&&output.gmailCard&&output.gmailCard.tok){
+        bfTakeGmailPending_(output.gmailCard.tok);
+      }
     } finally {lock.releaseLock();}
+    if(output&&output.gmailCard&&output.gmailCard.msgId){
+      try{bfTelegram_('editMessageReplyMarkup',{chat_id:chat,message_id:output.gmailCard.msgId,reply_markup:{inline_keyboard:[[{text:output.gmailCard.label,callback_data:'g:ok'}]]}});}
+      catch(e){console.error('Edit kartu gmail: '+bfRedact_(e&&e.message||e));}
+    }
     if(output&&output.text)bfSend_(chat,output.text,output.markup);
     if(changed){try{const now=bfAll_();bfRefreshDashboard_(now);bfRefreshAnalytics_(now);bfRefreshLoans_(now);}catch(d){console.error('Dashboard refresh: '+bfRedact_(d&&d.stack||d));}}
   } catch(err){
@@ -2170,11 +2191,35 @@ function bfCleanMerchant_(raw){
   // Strip trailing city after comma for uppercase QRIS merchant strings like "KEDAI CIREMAI 003, DEPOK"
   if(s===s.toUpperCase()&&s.indexOf(',')>0)s=s.split(',')[0].trim();
   s=bfClean_(s);
+  // Strip trailing branch number like "003" or "#02" while keeping "Apotek K24" / "212 Mart"
+  const stripped=s.replace(/\s+#?\d{2,4}$/,'').trim();
+  if(stripped)s=stripped;
   if(!s)return 'Transaksi Bank';
   if(s===s.toUpperCase()&&/[A-Z]{3,}/.test(s)){
     s=s.toLowerCase().replace(/\b([a-z])/g,function(c){return c.toUpperCase();});
   }
   return bfShort_(s,80);
+}
+function bfFormatMerchantTitle_(merchant,sub){
+  const m=bfClean_(merchant||'');
+  if(!m)return 'Transaksi Bank';
+  if(sub==='Food & Drink'){
+    if(/^(makan|kopi|minum|sarapan|jajan|snack|boba|es\s|nasi|bakso|mie|soto|sate|ayam|bubur|roti|martabak|dimsum|sushi|ramen|gelato)\b/i.test(m))return bfShort_(m,80);
+    if(/\b(starbucks|fore|janji jiwa|tuku|point coffee|cafe|kafe|coffee)\b/i.test(m))return bfShort_('Kopi · '+m,80);
+    if(/\b(mixue|chatime|boba)\b/i.test(m))return bfShort_('Minum · '+m,80);
+    return bfShort_('Makan · '+m,80);
+  }
+  if(sub==='Transport'){
+    if(/\b(spbu|pertamina|shell|vivo|bp)\b/i.test(m)&&!/^bensin\b/i.test(m))return bfShort_('Bensin · '+m,80);
+    if(/\bparkir/i.test(m)&&!/^parkir\b/i.test(m))return bfShort_('Parkir · '+m,80);
+  }
+  if(sub==='Health'&&/\b(apotek|kimia farma|k24|guardian|watsons)\b/i.test(m)&&!/^obat\b/i.test(m))return bfShort_('Obat · '+m,80);
+  if(sub==='Personal'){
+    if(/\b(barber|pangkas|cukur)\b/i.test(m)&&!/^(cukur|potong)\b/i.test(m))return bfShort_('Cukur · '+m,80);
+    if(/\blaundry\b/i.test(m)&&!/^laundry\b/i.test(m))return bfShort_('Laundry · '+m,80);
+  }
+  if(sub==='Entertainment'&&/\b(xxi|cgv|cinepolis|bioskop)\b/i.test(m)&&!/^(bioskop|nonton)\b/i.test(m))return bfShort_('Bioskop · '+m,80);
+  return bfShort_(m,80);
 }
 function bfStripHtml_(html){
   return String(html||'')
@@ -2300,18 +2345,35 @@ function bfParseBankEmail_(msg){
     kind:kind,
     amount:amount,
     desc:desc,
+    merchantKey:kind==='Expense'?bfRuleKey_(desc):'',
     at:at,
     selfTransfer:selfTransfer
   };
 }
 
+function bfResolveGmailSuggestion_(parsed,rules){
+  if(parsed.kind!=='Expense'){
+    return {
+      displayDesc:parsed.desc,
+      sub:parsed.kind==='Income'?'Income':'',
+      cat:parsed.kind==='Income'?'Income':'Investment',
+      matchedRule:null
+    };
+  }
+  const map=rules||{};
+  const rule=(parsed.merchantKey&&bfRuleFor_(map,parsed.merchantKey))||bfRuleFor_(map,parsed.desc)||null;
+  const sub=(rule&&rule.subcategory)||bfSub_(parsed.desc);
+  const cat=(rule&&rule.category)||bfCat_(parsed.desc);
+  const displayDesc=(rule&&rule.alias)?rule.alias:bfFormatMerchantTitle_(parsed.desc,sub);
+  return {displayDesc:displayDesc,sub:sub,cat:cat,matchedRule:rule};
+}
 function bfPutGmailPending_(parsed){
   const props=PropertiesService.getScriptProperties();
   const tok=Utilities.getUuid().replace(/-/g,'').slice(0,8);
   try{
     const all=props.getProperties(),now=Date.now(),maxAge=7*24*3600*1000;
     Object.keys(all).forEach(function(k){
-      if(k.indexOf('BF_GM_')===0){
+      if(k.indexOf('BF_GM_')===0||k.indexOf('BF_GMSG_')===0){
         const v=bfObject_(all[k]);
         if(!v.ts||now-Number(v.ts)>maxAge)props.deleteProperty(k);
       }
@@ -2320,21 +2382,57 @@ function bfPutGmailPending_(parsed){
   props.setProperty('BF_GM_'+tok,bfJson_(Object.assign({ts:Date.now()},parsed)));
   return tok;
 }
+function bfLinkGmailMessage_(tok,msgId){
+  if(!tok||!msgId)return;
+  const props=PropertiesService.getScriptProperties(),key='BF_GM_'+tok;
+  const data=bfObject_(props.getProperty(key));
+  if(!data.ts)return;
+  data.msgId=String(msgId);
+  props.setProperty(key,bfJson_(data));
+  props.setProperty('BF_GMSG_'+String(msgId),bfJson_({tok:tok,ts:Date.now()}));
+}
+function bfPeekGmailByMsgId_(msgId){
+  if(!msgId)return null;
+  const props=PropertiesService.getScriptProperties();
+  const linkKey='BF_GMSG_'+String(msgId);
+  const link=bfObject_(props.getProperty(linkKey));
+  if(!link.tok||!link.ts)return null;
+  const maxAge=7*24*3600*1000;
+  if(Date.now()-Number(link.ts)>maxAge){
+    props.deleteProperty(linkKey);
+    props.deleteProperty('BF_GM_'+link.tok);
+    return null;
+  }
+  const pend=bfObject_(props.getProperty('BF_GM_'+link.tok));
+  if(!pend.ts||Date.now()-Number(pend.ts)>maxAge){
+    props.deleteProperty(linkKey);
+    if(pend.ts)props.deleteProperty('BF_GM_'+link.tok);
+    return null;
+  }
+  return {tok:link.tok,pend:pend};
+}
 function bfTakeGmailPending_(tok){
   if(!/^[a-f0-9]{6,16}$/i.test(String(tok||'')))return null;
   const props=PropertiesService.getScriptProperties(),key='BF_GM_'+tok;
   const data=bfObject_(props.getProperty(key));
   if(!data.ts)return null;
-  if(Date.now()-Number(data.ts)>7*24*3600*1000){props.deleteProperty(key);throw new Error('Kartu mutasi sudah kedaluwarsa (>7 hari).');}
   props.deleteProperty(key);
+  if(data.msgId)props.deleteProperty('BF_GMSG_'+String(data.msgId));
+  if(Date.now()-Number(data.ts)>7*24*3600*1000)throw new Error('Kartu mutasi sudah kedaluwarsa (>7 hari).');
   return data;
 }
-function bfSendGmailCard_(chat,parsed){
-  const tok=bfPutGmailPending_(parsed);
+function bfSendGmailCard_(chat,parsed,rules){
+  const sug=bfResolveGmailSuggestion_(parsed,rules||{});
+  const stored=Object.assign({},parsed,{displayDesc:sug.displayDesc,suggestedSub:sug.sub,suggestedCat:sug.cat});
+  const tok=bfPutGmailPending_(stored);
+  const metaParts=[];
+  if(parsed.kind==='Expense'&&sug.sub)metaParts.push(bfHtml_(sug.sub));
+  metaParts.push(bfHtml_(parsed.at));
+  if(parsed.kind==='Expense'&&sug.sub==='Other')metaParts.push('balas untuk ubah');
   const hint=parsed.selfTransfer?'\n<i>Kemungkinan top-up / transfer sendiri</i>':'';
   const text='<b>Mutasi '+bfHtml_(bfCap_(parsed.source))+'</b>\n'+
-    bfHtml_(parsed.desc)+' · <b>'+bfRp_(parsed.amount)+'</b>\n'+
-    '<i>'+bfHtml_(parsed.at)+'</i>'+hint;
+    bfHtml_(sug.displayDesc)+' · <b>'+bfRp_(parsed.amount)+'</b>\n'+
+    '<i>'+metaParts.join(' · ')+'</i>'+hint;
   let keyboard;
   if(parsed.kind==='InvestmentBuy'){
     keyboard=[
@@ -2354,7 +2452,8 @@ function bfSendGmailCard_(chat,parsed){
       [{text:'Pemasukan',callback_data:'g:'+tok+':i'},{text:'Abaikan',callback_data:'g:'+tok+':x'}]
     ];
   }
-  bfSend_(chat,text,{inline_keyboard:keyboard});
+  const sent=bfSend_(chat,text,{inline_keyboard:keyboard});
+  if(sent&&sent.result&&sent.result.message_id)bfLinkGmailMessage_(tok,sent.result.message_id);
   return tok;
 }
 function bfGmailButton_(rows,tok,act){
@@ -2364,10 +2463,16 @@ function bfGmailButton_(rows,tok,act){
   const state=bfAccounts_(rows);
   if(act==='n'||act==='w'){
     const cat=act==='n'?'Needs':'Wants';
-    const rules=bfRules_(rows),rule=bfRuleFor_(rules,pend.desc);
-    const sub=(rule&&rule.subcategory)||bfSub_(pend.desc);
-    const ev=bfNew_('Expense',pend.desc,pend.amount,{category:cat,subcategory:sub,at:pend.at,meta:{gmailId:pend.gmailId,source:pend.source}});
-    return {events:[ev],toast:'Dicatat · '+cat,label:'Dicatat · '+cat};
+    const desc=pend.displayDesc||pend.desc;
+    const rules=bfRules_(rows),rule=(pend.merchantKey&&bfRuleFor_(rules,pend.merchantKey))||bfRuleFor_(rules,pend.desc);
+    const sub=(rule&&rule.subcategory)||pend.suggestedSub||bfSub_(pend.desc);
+    const meta={gmailId:pend.gmailId,source:pend.source};
+    if(pend.merchantKey){
+      meta.merchantKey=pend.merchantKey;
+      meta.rule={key:pend.merchantKey,category:cat,subcategory:sub!=='Other'?sub:''};
+    }
+    const ev=bfNew_('Expense',desc,pend.amount,{category:cat,subcategory:sub,at:pend.at,meta:meta});
+    return {events:[ev],toast:'Dicatat · '+cat+(sub&&sub!=='Other'?' · '+sub:''),label:'Dicatat · '+cat};
   }
   if(act==='i'){
     const alloc=bfBudgetParts_(pend.amount,bfRatioAt_(rows,pend.at));
@@ -2382,6 +2487,73 @@ function bfGmailButton_(rows,tok,act){
   }
   throw new Error('Aksi tombol tidak dikenali.');
 }
+function bfParseGmailReply_(rawText,pend){
+  const raw=bfClean_(rawText||'');
+  if(!raw)return null;
+  if(/^(abaikan|batal|skip)$/i.test(raw))return {ignore:true};
+  if(/^(needs|wants)$/i.test(raw)){
+    const catOnly=raw.toLowerCase()==='needs'?'Needs':'Wants';
+    const subOnly=(pend.suggestedSub&&pend.suggestedSub!=='Other')?pend.suggestedSub:bfSub_(pend.desc);
+    return {ignore:false,desc:pend.displayDesc||pend.desc,cat:catOnly,sub:subOnly||'Other'};
+  }
+  const ov=bfOverride_(raw);
+  let rem=ov.text,explicitCat=ov.category,explicitSub='';
+  if(!explicitCat){
+    const trailingCat=rem.match(/^(.*?)\s+(needs|wants)$/i);
+    if(trailingCat&&trailingCat[1].trim()){
+      rem=trailingCat[1].trim();
+      explicitCat=trailingCat[2].toLowerCase()==='needs'?'Needs':'Wants';
+    }
+  }
+  const sortedSubs=BF.subcategories.slice().sort(function(a,b){return b.length-a.length;});
+  for(let i=0;i<sortedSubs.length;i++){
+    const sc=sortedSubs[i],escaped=sc.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const subRe=new RegExp('^(.*?)(?:\\s*[·/|]\\s*|\\s+)'+escaped+'$','i');
+    const sm=rem.match(subRe);
+    if(sm&&sm[1].trim()){
+      rem=sm[1].trim();
+      explicitSub=sc;
+      break;
+    }
+  }
+  rem=bfClean_(rem.replace(/[·/|]+$/,''));
+  bfAssert_(!!rem&&rem.length<=120,'Nama transaksi harus 1-120 karakter.');
+  const customDesc=bfCap_(rem);
+  const sub=explicitSub||(bfSub_(customDesc)!=='Other'?bfSub_(customDesc):'')||((pend.suggestedSub&&pend.suggestedSub!=='Other')?pend.suggestedSub:'')||'Other';
+  const cat=explicitCat||(bfCat_(customDesc)!=='Uncategorized'?bfCat_(customDesc):'')||((pend.suggestedCat&&pend.suggestedCat!=='Uncategorized')?pend.suggestedCat:'')||'Uncategorized';
+  return {ignore:false,desc:customDesc,cat:cat,sub:sub};
+}
+function bfGmailReplyMessage_(msg,rows,updateId){
+  const replyTo=msg&&msg.reply_to_message;
+  if(!replyTo||!replyTo.message_id)return null;
+  const hit=bfPeekGmailByMsgId_(replyTo.message_id);
+  if(!hit)return null;
+  const parsed=bfParseGmailReply_(msg.text,hit.pend);
+  if(!parsed)return null;
+  if(parsed.ignore){
+    return {events:[],text:'Diabaikan.',gmailCard:{tok:hit.tok,msgId:replyTo.message_id,label:'Diabaikan'}};
+  }
+  const pend=hit.pend;
+  const meta={gmailId:pend.gmailId,source:pend.source};
+  if(pend.merchantKey){
+    meta.merchantKey=pend.merchantKey;
+    meta.rule={
+      key:pend.merchantKey,
+      alias:parsed.desc,
+      category:(parsed.cat==='Needs'||parsed.cat==='Wants')?parsed.cat:'',
+      subcategory:parsed.sub&&parsed.sub!=='Other'?parsed.sub:''
+    };
+  }
+  const ev=bfNew_('Expense',parsed.desc,pend.amount,{category:parsed.cat,subcategory:parsed.sub,at:pend.at,meta:meta});
+  const markup=parsed.cat==='Uncategorized'?bfCategoryKeyboard_([ev],updateId):null;
+  const info=(parsed.cat==='Uncategorized'?'belum berkategori':parsed.cat)+(parsed.sub&&parsed.sub!=='Other'?' · '+bfHtml_(parsed.sub):'');
+  return {
+    events:[ev],
+    text:'<b>Tercatat</b>\n'+bfHtml_(parsed.desc)+' · <b>−'+bfRp_(pend.amount)+'</b> · <i>'+info+'</i>',
+    markup:markup,
+    gmailCard:{tok:hit.tok,msgId:replyTo.message_id,label:'Dicatat'+(parsed.cat!=='Uncategorized'?' · '+parsed.cat:'')}
+  };
+}
 function bfGetOrCreateGmailLabel_(name){
   return GmailApp.getUserLabelByName(name)||GmailApp.createLabel(name);
 }
@@ -2395,6 +2567,7 @@ function bfSyncGmail_(){
   const seen=Array.isArray(seenArr)?seenArr:[];
   const seenMap={};seen.forEach(function(id){seenMap[id]=true;});
   const threads=GmailApp.search(BF_GMAIL_QUERY,0,20);
+  const rules=threads.length?bfRules_(bfAll_()):{};
   let checked=0,sent=0,ignored=0;
   threads.forEach(function(thread){
     const msgs=thread.getMessages();
@@ -2407,7 +2580,7 @@ function bfSyncGmail_(){
       checked++;
       try{
         const parsed=bfParseBankEmail_({id:id,from:m.getFrom(),subject:m.getSubject(),body:m.getPlainBody()||m.getBody(),date:m.getDate()});
-        if(parsed&&!parsed.ignore){bfSendGmailCard_(chat,parsed);sent++;}
+        if(parsed&&!parsed.ignore){bfSendGmailCard_(chat,parsed,rules);sent++;}
         else ignored++;
         seenMap[id]=true;seen.push(id);
       }catch(e){

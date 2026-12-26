@@ -133,6 +133,7 @@ function createHarness(opts) {
   const sentMessages = [];
   const callbackAnswers = [];
   const editedMarkups = [];
+  let msgSeq = 100;
   let nowDate = new Date(opts.now || '2026-10-28T05:00:00Z'); // 12:00 WIB
 
   const spreadsheet = {
@@ -198,8 +199,12 @@ function createHarness(opts) {
       fetch: (url, req) => {
         const method = url.split('/').pop();
         const body = JSON.parse(req.payload || '{}');
-        if (method === 'sendMessage') sentMessages.push(body);
-        else if (method === 'answerCallbackQuery') callbackAnswers.push(body);
+        if (method === 'sendMessage') {
+          const messageId = ++msgSeq;
+          sentMessages.push(Object.assign({}, body, { message_id: messageId }));
+          return { getContentText: () => JSON.stringify({ ok: true, result: { message_id: messageId } }), getResponseCode: () => 200 };
+        }
+        if (method === 'answerCallbackQuery') callbackAnswers.push(body);
         else if (method === 'editMessageReplyMarkup') editedMarkups.push(body);
         return { getContentText: () => JSON.stringify({ ok: true, result: true }), getResponseCode: () => 200 };
       }
@@ -249,6 +254,26 @@ function createHarness(opts) {
     return sentMessages[sentMessages.length - 1];
   }
 
+  function replyText(text, replyToMsgId, customDate) {
+    const id = ++updateSeq;
+    const unix = Math.floor((customDate || nowDate).getTime() / 1000);
+    sandbox.doPost({
+      parameter: { access_key: props.WEBHOOK_SECRET },
+      postData: {
+        contents: JSON.stringify({
+          update_id: id,
+          message: {
+            chat: { id: 1001, type: 'private' },
+            date: unix,
+            text,
+            reply_to_message: { message_id: replyToMsgId }
+          }
+        })
+      }
+    });
+    return sentMessages[sentMessages.length - 1];
+  }
+
   function clickCallback(data, msgDateSec) {
     const id = ++updateSeq;
     sandbox.doPost({
@@ -289,7 +314,7 @@ function createHarness(opts) {
 
   return {
     ctx: sandbox, sheets, props, sentMessages, callbackAnswers, editedMarkups,
-    sendText, clickCallback, signInitData, callMini,
+    sendText, replyText, clickCallback, signInitData, callMini,
     setNow: (iso) => { nowDate = new Date(iso); }
   };
 }
@@ -621,7 +646,8 @@ GoPay`
   assert.equal(jagoQris.source, 'Jago');
   assert.equal(jagoQris.kind, 'Expense');
   assert.equal(jagoQris.amount, 10000);
-  assert.equal(jagoQris.desc, 'Kedai Ciremai 003');
+  assert.equal(jagoQris.desc, 'Kedai Ciremai');
+  assert.equal(jagoQris.merchantKey, 'kedai ciremai');
   assert.equal(jagoQris.at, '2026-12-20');
   assert.equal(jagoQris.selfTransfer, false);
 
@@ -851,4 +877,120 @@ test('12. Simplified debt commands and minimalist emoji-free bot responses', () 
   assert.match(r.text, /Piutang kembali/);
   assert.match(r.text, /Lunas/);
   assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).total, 500000);
+});
+
+test('13. Smart QRIS categorization, concise auto-naming, reply-to-card, and learned merchant aliases', () => {
+  const makeMsg = (id, toLine, amountStr, dateIso) => ({
+    getId: () => id,
+    getFrom: () => 'Jago <noreply@jago.com>',
+    getSubject: () => 'Payment successful',
+    getPlainBody: () => `Thank you for trusting Jago! You have made a payment:\nTo\n${toLine}\nAmount\n${amountStr}\nTransaction Date\n26 December 2026\nTransaction Status\nSuccessful\nAcquirer Name\nGoPay`,
+    getBody: () => '',
+    getDate: () => new Date(dateIso)
+  });
+
+  const threads = [
+    {
+      addLabel: () => {},
+      getMessages: () => [
+        makeMsg('q1', 'KEDAI CIREMAI 003, DEPOK', 'Rp 15.000', '2026-12-26T04:00:00Z'),
+        makeMsg('q2', 'BERKAH JAYA 01, SLEMAN', 'Rp 20.000', '2026-12-26T04:05:00Z')
+      ]
+    }
+  ];
+
+  const h = createHarness({
+    now: '2026-12-26T05:00:00Z',
+    props: { BF_GMAIL_SINCE: String(new Date('2026-12-26T00:00:00Z').getTime()) },
+    gmailThreads: threads
+  });
+  h.sendText('/saldoawal 1000000');
+
+  // 1. Sync first two emails
+  const r1 = h.ctx.syncGmail();
+  assert.equal(r1.sent, 2);
+
+  const ciremaiCard = h.sentMessages.filter((m) => /Kedai Ciremai/i.test(m.text))[0];
+  const berkahCard = h.sentMessages.filter((m) => /Berkah Jaya/i.test(m.text))[0];
+  assert.ok(ciremaiCard && berkahCard);
+
+  // Kedai Ciremai -> auto-named "Makan · Kedai Ciremai", subcategory Food & Drink (no 003, not Other!)
+  assert.match(ciremaiCard.text, /Makan · Kedai Ciremai/);
+  assert.doesNotMatch(ciremaiCard.text, /003/);
+  assert.match(ciremaiCard.text, /Food &amp; Drink/);
+  assert.doesNotMatch(ciremaiCard.text, /balas untuk ubah/);
+
+  // Tap Needs on Kedai Ciremai
+  const ciremaiNeeds = ciremaiCard.reply_markup.inline_keyboard[0][0].callback_data;
+  h.clickCallback(ciremaiNeeds);
+  const eff1 = h.ctx.bfEffective_(h.ctx.bfAll_());
+  const ciremaiTx = eff1.filter((x) => x.kind === 'Expense' && /Ciremai/i.test(x.desc))[0];
+  assert.equal(ciremaiTx.desc, 'Makan · Kedai Ciremai');
+  assert.equal(ciremaiTx.category, 'Needs');
+  assert.equal(ciremaiTx.subcategory, 'Food & Drink');
+  assert.equal(ciremaiTx.meta.merchantKey, 'kedai ciremai');
+
+  // 2. Unknown merchant Berkah Jaya -> Other + "balas untuk ubah"
+  assert.match(berkahCard.text, /Berkah Jaya/);
+  assert.match(berkahCard.text, /Other/);
+  assert.match(berkahCard.text, /balas untuk ubah/);
+
+  // Reply "makan siang (needs)" to Berkah Jaya card
+  const replyRes = h.replyText('makan siang (needs)', berkahCard.message_id);
+  assert.match(replyRes.text, /Tercatat/);
+  assert.match(replyRes.text, /Makan siang/);
+  assert.match(replyRes.text, /Needs · Food &amp; Drink/);
+  const updatedMarkup = h.editedMarkups.filter((e) => e.message_id === berkahCard.message_id).slice(-1)[0];
+  assert.ok(updatedMarkup);
+  assert.equal(updatedMarkup.reply_markup.inline_keyboard[0][0].text, 'Dicatat · Needs');
+
+  const berkahTx = h.ctx.bfEffective_(h.ctx.bfAll_()).filter((x) => x.kind === 'Expense' && x.amount === 20000)[0];
+  assert.equal(berkahTx.desc, 'Makan siang');
+  assert.equal(berkahTx.category, 'Needs');
+  assert.equal(berkahTx.subcategory, 'Food & Drink');
+
+  // 3. Next email from BERKAH JAYA 02, SLEMAN automatically reuses learned alias, category & subcategory
+  threads.push({
+    addLabel: () => {},
+    getMessages: () => [
+      makeMsg('q3', 'BERKAH JAYA 02, SLEMAN', 'Rp 22.000', '2026-12-26T04:30:00Z')
+    ]
+  });
+  const r2 = h.ctx.syncGmail();
+  assert.equal(r2.sent, 1);
+  const berkahCard2 = h.sentMessages[h.sentMessages.length - 1];
+  assert.match(berkahCard2.text, /Makan siang/);
+  assert.match(berkahCard2.text, /Food &amp; Drink/);
+  assert.doesNotMatch(berkahCard2.text, /balas untuk ubah/);
+  h.clickCallback(berkahCard2.reply_markup.inline_keyboard[0][0].callback_data);
+  const berkahTx2 = h.ctx.bfEffective_(h.ctx.bfAll_()).filter((x) => x.kind === 'Expense' && x.amount === 22000)[0];
+  assert.equal(berkahTx2.desc, 'Makan siang');
+  assert.equal(berkahTx2.subcategory, 'Food & Drink');
+
+  // 4. Mini App edit on Kedai Ciremai updates learned alias rule for future emails
+  const initData = h.signInitData(1001);
+  const editRes = h.callMini({
+    initData,
+    action: 'edit',
+    payload: { id: ciremaiTx.id, desc: 'Makan · Ciremai', category: 'Wants' }
+  });
+  assert.equal(editRes.ok, true);
+  threads.push({
+    addLabel: () => {},
+    getMessages: () => [
+      makeMsg('q4', 'KEDAI CIREMAI 003, DEPOK', 'Rp 18.000', '2026-12-26T04:45:00Z')
+    ]
+  });
+  const r3 = h.ctx.syncGmail();
+  assert.equal(r3.sent, 1);
+  const ciremaiCard2 = h.sentMessages[h.sentMessages.length - 1];
+  assert.match(ciremaiCard2.text, /Makan · Ciremai/);
+
+  // 5. /aturan displays alias rule cleanly and /aturan hapus removes it completely
+  const listRes = h.sendText('/aturan');
+  assert.match(listRes.text, /berkah jaya → "Makan siang"/);
+  assert.match(listRes.text, /kedai ciremai → "Makan · Ciremai"/);
+  h.sendText('/aturan hapus berkah jaya');
+  const rulesAfter = h.ctx.bfRules_(h.ctx.bfAll_());
+  assert.equal(rulesAfter['berkah jaya'], undefined);
 });
