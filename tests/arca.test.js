@@ -995,7 +995,7 @@ test('13. Smart QRIS categorization, concise auto-naming, reply-to-card, and lea
   assert.equal(rulesAfter['berkah jaya'], undefined);
 });
 
-test('14. Emergency target & auto-spillover to sinking funds (smallest gap first) on allocate & closing', () => {
+test('14. Emergency target & auto-spillover: Emergency → sinking funds → Siap Invest (+ auto-draw)', () => {
   const h = createHarness({ now: '2026-09-10T05:00:00Z' });
   h.sendText('/saldoawal 2000000');
   h.sendText('2026-09-01 gajian 1000000'); // Needs 200k, Wants 200k, Saving 500k, Invest 100k
@@ -1013,14 +1013,18 @@ test('14. Emergency target & auto-spillover to sinking funds (smallest gap first
   assert.equal(funds.hp.balance, 100000);
   assert.equal(funds.kursi.balance, 50000);
 
-  // 2. Closing sweep in Oct for Sep (300k) -> fills kursi remaining 250k, leftover 50k goes to emergency
+  // 2. Closing sweep in Oct for Sep (300k) -> fills kursi remaining 250k, overflow 50k goes to Siap Invest & adds to Investment plan!
   h.setNow('2026-10-05T05:00:00Z');
   const sweepRes = h.sendText('/closing sweep');
   assert.match(sweepRes.text, /Kursi Rp250\.000/);
-  assert.match(sweepRes.text, /Emergency Rp50\.000/);
+  assert.match(sweepRes.text, /Siap Invest Rp50\.000/);
   funds = h.ctx.bfFunds_(h.ctx.bfAll_());
   assert.equal(funds.kursi.balance, 300000);
-  assert.equal(funds.emergency.balance, 550000);
+  assert.equal(funds.emergency.balance, 500000);
+  assert.equal(funds['siap invest'].balance, 50000);
+  let iv = h.ctx.bfInvestPlan_(h.ctx.bfAll_());
+  assert.equal(iv.months['2026-09'].plan, 150000); // 100k routine + 50k Siap Invest overflow
+  assert.equal(iv.due, 150000);
 
   // 3. Add late Sep expense 100k (Needs left becomes 0 -> sweep drops 300k -> 200k) and run /closing ulang
   h.sendText('2026-09-20 makan siang 100000');
@@ -1029,21 +1033,74 @@ test('14. Emergency target & auto-spillover to sinking funds (smallest gap first
   assert.match(recalcRes.text, /Kursi Rp200\.000/);
   funds = h.ctx.bfFunds_(h.ctx.bfAll_());
   assert.equal(funds.kursi.balance, 250000); // 50k manual + 200k sweep
-  assert.equal(funds.emergency.balance, 500000); // post-cancel recalculation does not keep old 50k
+  assert.equal(funds.emergency.balance, 500000);
+  assert.equal(funds['siap invest'] ? funds['siap invest'].balance : 0, 0);
+  iv = h.ctx.bfInvestPlan_(h.ctx.bfAll_());
+  assert.equal(iv.months['2026-09'].plan, 100000);
 
-  // 4. Mini App fund_target updates Emergency target & fund_allocate spills into new fund
+  // 4. Mini App fund_target updates Emergency target & fund_allocate spills into Siap Invest when all funds full
   const initData = h.signInitData(1001);
   let res = h.callMini({ initData, action: 'fund_target', payload: { name: 'emergency', target: 800000 } });
   assert.equal(res.ok, true);
   assert.equal(res.funds.filter((f) => f.name === 'emergency')[0].target, 800000);
 
-  res = h.callMini({ initData, action: 'fund_create', payload: { name: 'liburan', target: 400000 } });
+  res = h.callMini({ initData, action: 'fund_create', payload: { name: 'liburan', target: 50000 } });
   assert.equal(res.ok, true);
-  // kursi gap is 50k (< liburan gap 400k), emergency gap is 300k -> 400k fills emergency 300k + kursi 50k + liburan 50k
-  res = h.callMini({ initData, action: 'fund_allocate', payload: { name: 'emergency', amount: 400000 } });
+  // emergency gap 300k, kursi gap 50k, liburan gap 50k -> 520k fills all three + 120k to Siap Invest!
+  res = h.callMini({ initData, action: 'fund_allocate', payload: { name: 'emergency', amount: 520000 } });
   assert.equal(res.ok, true);
   const byName = Object.fromEntries(res.funds.map((f) => [f.name, f.balance]));
   assert.equal(byName.emergency, 800000);
   assert.equal(byName.kursi, 300000);
   assert.equal(byName.liburan, 50000);
+  assert.equal(byName['siap invest'], 120000);
+
+  // 5. Protected from closing
+  const closeSiap = h.sendText('/hapusfund siap invest');
+  assert.match(closeSiap.text, /tidak bisa ditutup/i);
+
+  // 6. invest 150k auto-draws 120k from Siap Invest + 30k from free cash
+  const accBefore = h.ctx.bfAccounts_(h.ctx.bfAll_());
+  const invRes = h.sendText('invest 150k');
+  assert.match(invRes.text, /Dari Siap Invest · Rp120\.000/);
+  const accAfter = h.ctx.bfAccounts_(h.ctx.bfAll_());
+  assert.equal(accAfter.funds['siap invest'].balance, 0);
+  assert.equal(accAfter.total, accBefore.total - 150000);
+  assert.equal(accAfter.free, accBefore.free - 30000);
+  assert.equal(h.ctx.bfVisibleFunds_(accAfter.funds).some((f) => f.name === 'siap invest'), false);
+  // Consuming Siap Invest must NOT reduce monthly Saving netContrib
+  assert.equal(h.ctx.bfBudget_(h.ctx.bfAll_(), '2026-10').netContrib, 520000);
+});
+
+test('15. Auto-closing triggers automatically on day 1 via syncGmail and is idempotent with dailyTick', () => {
+  const h = createHarness({ now: '2026-09-10T05:00:00Z' });
+  h.sheets.Dashboard = createMockSheet('Dashboard');
+  h.sheets.Dashboard.getRange('A2').setValue('ARCA   /   PERSONAL OVERVIEW');
+  h.sheets.Analytics = createMockSheet('Analytics');
+  h.sheets.Analytics.getRange('A1').setValue('ARCA / ANALYTICS');
+  h.sheets.Loans = createMockSheet('Loans');
+  h.sheets.Loans.getRange('A1').setValue('ARCA / LOANS');
+  h.sendText('/saldoawal 2000000');
+  h.sendText('2026-09-01 gajian 1000000'); // Needs 200k, Wants 200k, Saving 500k, Invest 100k
+  h.sendText('2026-09-05 makan 100000'); // Sep sweep = 300k
+  h.sendText('target emergency 200k'); // No sinking funds -> 200k Emergency, 100k Siap Invest!
+
+  // Move to day 1 of October (2026-10-01)
+  h.setNow('2026-10-01T01:00:00Z'); // 08:00 WIB
+  h.ctx.syncGmail();
+
+  const closingMsgs = h.sentMessages.filter((m) => /Closing September 2026/.test(m.text));
+  assert.equal(closingMsgs.length, 1);
+  assert.match(closingMsgs[0].text, /Emergency Rp200\.000/);
+  assert.match(closingMsgs[0].text, /Siap Invest Rp100\.000/);
+
+  const funds = h.ctx.bfFunds_(h.ctx.bfAll_());
+  assert.equal(funds.emergency.balance, 200000);
+  assert.equal(funds['siap invest'].balance, 100000);
+
+  // Subsequent dailyTick on the same day MUST be idempotent (no duplicate sweep/receipt)
+  h.ctx.dailyTick();
+  const closingMsgsAfter = h.sentMessages.filter((m) => /Closing September 2026/.test(m.text));
+  assert.equal(closingMsgsAfter.length, 1);
+  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_())['siap invest'].balance, 100000);
 });

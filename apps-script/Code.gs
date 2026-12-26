@@ -1,15 +1,16 @@
-/** Arca v2.3.0 — Google Apps Script. All .gs files share one global scope.
+/** Arca v2.4.0 — Google Apps Script. All .gs files share one global scope.
  * - Rebrand ke Arca dengan kompatibilitas penuh terhadap sheet Transactions/Dashboard/Analytics/Loans lama.
  * - Single-pass index (bfIndex_) agar kalkulasi ledger cepat meski baris ribuan.
  * - Siklus sinking fund lengkap: event FundClose + command `hapus fund <nama>` / `/hapusfund <nama>`.
- * - Target fund Emergency + auto-spillover ke sinking fund (sisa target terkecil dulu) saat alokasi & closing.
+ * - Target Emergency + auto-spillover: Emergency → sinking fund → Siap Invest (+ auto-tarik saat setor investasi).
+ * - Auto-closing otomatis tiap tanggal 1 bulan baru (lewat dailyTick maupun trigger Gmail sync).
  * - Edit, kategorikan, subkategori, & batal berdasarkan deskripsi (tanpa wajib hafal #ID) + inline picker.
  * - Aturan otomatis (/aturan) ikut mengingat alias merchant, kategori, & subkategori + kamus QRIS Indonesia.
  * - Rekonsiliasi saldo per kantong + snapshot (Mini App & /sesuaikan).
  * - Auto-baca email transaksi Gmail (wondr, Jago, BSI, Flip, deposit Pluang) -> konfirmasi 1-tap & balas kartu Telegram.
  * Format kolom sheet Transactions (A:M) tidak berubah. */
 const BF = {
-  name:'Arca', version:'2.3.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:2,
+  name:'Arca', version:'2.4.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:1, investFund:'siap invest',
   analytics:'Analytics', help:'README', defaultAccount:'Utama',
   headers:['Tanggal','Deskripsi','Nominal (Rp)','Kategori','Update ID','Jenis','Fund','Status','Akun','Subkategori','Tujuan','Meta JSON','Tanggal Efektif'],
   categories:['Needs','Wants','Uncategorized'],
@@ -197,12 +198,22 @@ function bfFunds_(rowsOrIdx){
   return funds;
 }
 function bfReserved_(funds){return Object.keys(funds).reduce(function(n,k){return n+funds[k].balance;},0);}
+function bfFundLabel_(name){
+  const n=bfName_(name);
+  if(n==='emergency')return 'Emergency';
+  if(n===BF.investFund)return 'Siap Invest';
+  return bfCap_(name);
+}
 function bfVisibleFunds_(funds){
-  return Object.keys(funds).sort(function(a,b){return a==='emergency'?-1:b==='emergency'?1:a.localeCompare(b);})
+  return Object.keys(funds).sort(function(a,b){
+    if(a==='emergency')return -1;if(b==='emergency')return 1;
+    if(a===BF.investFund)return -1;if(b===BF.investFund)return 1;
+    return a.localeCompare(b);
+  })
     .map(function(k){return funds[k];})
     .filter(function(f){return !(f.closed&&f.balance===0)&&(f.balance!==0||f.target!==null||f.name==='emergency');});
 }
-/** Bagi dana ke Emergency sampai target penuh, lalu alirkan sisanya ke sinking fund bertarget (sisa target terkecil dulu). */
+/** Bagi dana ke Emergency sampai target penuh, lalu sinking fund bertarget (sisa terkecil dulu), sisanya ke Siap Invest. */
 function bfDistributeEmergencyOverflow_(funds,amount){
   const total=Math.round(Number(amount)||0);
   if(total<=0)return [];
@@ -219,7 +230,7 @@ function bfDistributeEmergencyOverflow_(funds,amount){
   if(rem>0){
     const targets=Object.keys(funds).filter(function(k){
       const f=funds[k];
-      return k!=='emergency'&&f&&!f.closed&&f.target!==null&&f.target>0&&f.balance<f.target;
+      return k!=='emergency'&&k!==BF.investFund&&f&&!f.closed&&f.target!==null&&f.target>0&&f.balance<f.target;
     }).map(function(k){return funds[k];}).sort(function(a,b){
       const ga=a.target-a.balance,gb=b.target-b.balance;
       return ga!==gb?ga-gb:a.name.localeCompare(b.name);
@@ -231,15 +242,14 @@ function bfDistributeEmergencyOverflow_(funds,amount){
     }
   }
   if(rem>0){
-    if(plan.length&&plan[0].fund==='emergency')plan[0].amount+=rem;
-    else plan.push({fund:'emergency',amount:rem});
+    plan.push({fund:BF.investFund,amount:rem});
   }
   return plan;
 }
 function bfFormatSweepPlan_(items){
   if(!items||!items.length)return 'ke Emergency';
   if(items.length===1&&items[0].fund==='emergency')return 'ke Emergency';
-  return '('+items.map(function(x){return bfCap_(x.fund)+' '+bfRp_(x.amount);}).join(' · ')+')';
+  return '('+items.map(function(x){return bfFundLabel_(x.fund)+' '+bfRp_(x.amount);}).join(' · ')+')';
 }
 function bfAccounts_(rowsOrIdx){
   const idx=bfIndex_(rowsOrIdx),result={[bfName_(BF.defaultAccount)]:0};
@@ -290,7 +300,7 @@ function bfBudget_(rowsOrIdx,month){
     }
     if(r.kind==='Sweep'){swept+=r.amount;contrib+=r.amount;}
     if(r.kind==='FundAllocation')contrib+=r.amount;
-    if(r.kind==='FundRelease')released+=r.amount;
+    if(r.kind==='FundRelease'&&!(r.meta&&r.meta.forInvest))released+=r.amount;
     if(r.kind==='Expense'||r.kind==='FundExpense'||r.kind==='Refund'){
       const sign=r.kind==='Refund'?-1:1;
       if(r.kind==='FundExpense')expenseFund+=r.amount;
@@ -466,6 +476,20 @@ function bfIntentHint_(desc){
 function bfValidName_(s){return !!s&&s.length<=60&&/^[\p{L}\p{N}][\p{L}\p{N} _.-]*$/u.test(s);}
 function bfAction_(type,name,raw,at,override){const n=bfName_(name),a=bfMoney_(raw);return !override&&bfValidName_(n)&&bfPositive_(a)?{type:type,name:n,amount:a,at:at}:null;}
 function bfMoneyInput_(s){const amount=bfMoney_(s);if(amount===null)throw new Error('Nominal tidak valid. Contoh: 25000 atau 25k.');return amount;}
+function bfInvestBuyEvents_(state,amount,at,extraMeta){
+  bfAssert_(state.hasOpening,'Masukkan /saldoawal dulu sebelum mencatat setoran investasi.');
+  const siapBal=(state.funds[BF.investFund]&&state.funds[BF.investFund].balance)||0;
+  const fromSiap=Math.min(amount,siapBal);
+  const fromFree=amount-fromSiap;
+  bfAssert_(state.free>=fromFree,'Uang bebas tidak cukup untuk setoran ini: '+bfRp_(state.free)+(siapBal>0?' (+ Siap Invest '+bfRp_(siapBal)+')':'')+'. Dana di Funds tidak dipakai diam-diam.');
+  const events=[];
+  if(fromSiap>0){
+    events.push(bfNew_('FundRelease','Pakai Siap Invest',fromSiap,{fund:BF.investFund,category:'Investment',at:at,meta:{forInvest:true}}));
+  }
+  const meta=Object.assign(fromSiap>0?{fromSiapInvest:fromSiap}:{},extraMeta||{});
+  events.push(bfNew_('InvestmentBuy','Setor investasi',amount,{category:'Investment',at:at,meta:meta}));
+  return events;
+}
 function bfNewEvents_(input,rows){
   const parsed=[];
   String(input).split(/\r?\n/).map(bfClean_).filter(Boolean).forEach(function(line){
@@ -480,9 +504,11 @@ function bfNewEvents_(input,rows){
     const proposed=bfApply_(rows,result);
     const state=bfAccounts_(proposed),funds=state.funds;
     if(a.type==='target'){
+      bfAssert_(a.name!==BF.investFund,'Siap Invest terisi otomatis dari kelebihan Emergency & sinking fund.');
       result.push(bfNew_('FundTarget','Target '+a.name,a.amount,{fund:a.name,at:a.at,category:'Fund'}));
     } else if(a.type==='fundAllocate'){
       bfAssert_(state.hasOpening,'Masukkan /saldoawal sebelum mengalokasikan dana.');
+      bfAssert_(a.name!==BF.investFund,'Siap Invest terisi otomatis dari kelebihan Emergency & sinking fund.');
       bfAssert_(a.name==='emergency'||(!!funds[a.name]&&!funds[a.name].closed),'Fund belum ada atau sudah ditutup; buat dengan: target '+a.name+' 200k');
       bfAssert_(state.free>=a.amount,'Saldo bebas tidak cukup: '+bfRp_(state.free));
       if(a.name==='emergency'){
@@ -499,9 +525,7 @@ function bfNewEvents_(input,rows){
       const rule=bfRuleFor_(rules,a.desc),sub=(rule&&rule.subcategory)||bfSub_(a.desc);
       result.push(bfNew_('FundExpense',a.desc,a.amount,{fund:a.name,category:a.category,subcategory:sub,account:a.account,at:a.at}));
     } else if(a.type==='investBuy'){
-      bfAssert_(state.hasOpening,'Masukkan /saldoawal dulu sebelum mencatat setoran investasi.');
-      bfAssert_(state.free>=a.amount,'Uang bebas tidak cukup untuk setoran ini: '+bfRp_(state.free)+'. Dana di Funds tidak dipakai diam-diam.');
-      result.push(bfNew_('InvestmentBuy','Setor investasi',a.amount,{category:'Investment',at:a.at}));
+      bfInvestBuyEvents_(state,a.amount,a.at).forEach(function(e){result.push(e);});
     } else if(a.type==='investSell'){
       bfAssert_(state.hasOpening,'Masukkan /saldoawal dulu sebelum mencatat penarikan investasi.');
       result.push(bfNew_('InvestmentSell','Tarik investasi',a.amount,{category:'Investment',at:a.at}));
@@ -552,7 +576,7 @@ function bfTakePending_(tok){
 function bfCloseFundAction_(rows,rawName,confirmed){
   const name=bfName_(rawName);
   bfAssert_(!!name&&bfValidName_(name),'Sebutkan nama sinking fund yang ingin ditutup. Contoh: /hapusfund kursi.');
-  bfAssert_(name!=='emergency','Fund Emergency tidak bisa ditutup.');
+  bfAssert_(name!=='emergency'&&name!==BF.investFund,'Fund '+bfFundLabel_(name)+' tidak bisa ditutup.');
   const funds=bfFunds_(rows),f=funds[name];
   bfAssert_(!!f&&!f.closed,'Fund "'+name+'" tidak ditemukan atau sudah ditutup.');
   if(f.balance===0){
@@ -1251,7 +1275,7 @@ function bfLateClosingNote_(rowsAfter,events){
  * Setoran investasi FIFO.
  * ------------------------------------------------------------------ */
 function bfInvestPlan_(rowsOrIdx){
-  const idx=bfIndex_(rowsOrIdx),start=idx.startMonth,now=bfMonth_(),months={},depByMonth={};
+  const idx=bfIndex_(rowsOrIdx),start=idx.startMonth,now=bfMonth_(),months={},depByMonth={},siapInByMonth={};
   let deposited=0,withdrawn=0;
   if(start)idx.effective.forEach(function(r){
     const em=String(r.at).slice(0,7);
@@ -1261,14 +1285,21 @@ function bfInvestPlan_(rowsOrIdx){
       const bucket=em>now?now:em;
       depByMonth[bucket]=(depByMonth[bucket]||0)+r.amount;
     } else if(r.kind==='InvestmentSell')withdrawn+=r.amount;
+    else if((r.kind==='Sweep'||r.kind==='FundAllocation')&&r.fund===BF.investFund){
+      siapInByMonth[em]=(siapInByMonth[em]||0)+r.amount;
+    } else if(r.kind==='FundRelease'&&r.fund===BF.investFund&&!(r.meta&&r.meta.forInvest)){
+      siapInByMonth[em]=(siapInByMonth[em]||0)-r.amount;
+    }
   });
   let pool=deposited,due=0,m=start,guard=0,carryDue=0,carrySurplus=0;
   while(start&&m<=now&&guard++<600){
-    const plan=bfBudget_(idx,m).planned[3],covered=Math.min(plan,pool);
+    const basePlan=bfBudget_(idx,m).planned[3];
+    const extraPlan=Math.max(0,siapInByMonth[m]||0);
+    const plan=basePlan+extraPlan,covered=Math.min(plan,pool);
     pool-=covered;due+=plan-covered;
     const totalPlan=plan+carryDue,avail=carrySurplus+(depByMonth[m]||0);
     const totalCovered=Math.min(totalPlan,avail),totalDue=totalPlan-totalCovered;
-    months[m]={plan:plan,covered:covered,due:plan-covered,carryIn:carryDue,totalPlan:totalPlan,totalCovered:totalCovered,totalDue:totalDue};
+    months[m]={plan:plan,basePlan:basePlan,extraPlan:extraPlan,covered:covered,due:plan-covered,carryIn:carryDue,totalPlan:totalPlan,totalCovered:totalCovered,totalDue:totalDue};
     carryDue=totalDue;carrySurplus=Math.max(0,avail-totalPlan);
     m=bfNextMonth_(m);
   }
@@ -1287,16 +1318,15 @@ function bfInvestText_(iv,month,plan){
   return t;
 }
 function bfInvestNote_(before,after,events){
-  const a=bfInvestPlan_(before),b=bfInvestPlan_(after),s=bfAccounts_(after),lines=['<b>INVESTMENT</b>'];
+  const a=bfInvestPlan_(before),b=bfInvestPlan_(after),s=bfAccounts_(after),lines=['<b>Investment</b>'];
+  const fromSiap=events.reduce(function(n,e){return n+(e.kind==='InvestmentBuy'&&e.meta&&e.meta.fromSiapInvest?e.meta.fromSiapInvest:0);},0);
+  if(fromSiap>0)lines.push('Dari Siap Invest · '+bfRp_(fromSiap));
   const covered=Object.keys(b.months).filter(function(m){return b.months[m].covered>((a.months[m]||{}).covered||0);})
     .map(function(m){return bfMonthName_(m)+' '+bfRp_(b.months[m].covered-((a.months[m]||{}).covered||0));});
   if(covered.length)lines.push('Menutup rencana: '+covered.join(', '));
   lines.push(b.due>0?'Belum disetor: '+bfRp_(b.due):'Rencana sampai bulan ini sudah tertutup semua.');
   if(b.surplus>0)lines.push('Kelebihan '+bfRp_(b.surplus)+' dihitung untuk rencana bulan berikutnya.');
   lines.push('Kas '+bfRp_(s.total)+' · bebas '+bfRp_(s.free));
-  const sell=events.some(function(e){return e.kind==='InvestmentSell';}),buy=events.some(function(e){return e.kind==='InvestmentBuy';});
-  lines.push('<i>'+(buy?'Setoran bukan pengeluaran: budget Needs/Wants dan sapu tidak berubah.':'')+(buy&&sell?' ':'')+
-    (sell?'Penarikan bukan pemasukan: budget tidak bertambah.':'')+'</i>');
   return lines.join('\n');
 }
 
@@ -1305,7 +1335,7 @@ function bfRenderSaldo_(rows){
   const idx=bfIndex_(rows),stats=bfAllStats_(idx),s=stats.account;
   if(!s.hasOpening)return '<b>Saldo</b>\nBelum ada saldo awal. Ketik <code>/saldoawal 1500000</code>';
   const funds=bfVisibleFunds_(s.funds).map(function(f){
-    return '• '+(f.name==='emergency'?'Emergency':bfHtml_(bfCap_(f.name)))+' · '+bfRp_(f.balance)+(f.target===null?'':' / '+bfRp_(f.target));});
+    return '• '+bfHtml_(bfFundLabel_(f.name))+' · '+bfRp_(f.balance)+(f.target===null?'':' / '+bfRp_(f.target));});
   const iv=bfInvestPlan_(idx);
   return '<b>Saldo</b>\n'+
     'Total <b>'+bfRp_(s.total)+'</b>\n'+
@@ -1335,7 +1365,7 @@ function bfKindLabel_(r){
     case 'FundAllocation':return 'alokasi ke fund';
     case 'FundRelease':return 'tarik dari fund';
     case 'FundClose':return 'tutup fund';
-    case 'Sweep':return 'sapu ke '+(r.fund?bfCap_(r.fund):'Emergency');
+    case 'Sweep':return 'sapu ke '+(r.fund?bfFundLabel_(r.fund):'Emergency');
     case 'InvestmentBuy':return 'setor investasi';
     case 'InvestmentSell':return 'tarik investasi';
     case 'LoanBorrow':return 'utang masuk';
@@ -1476,7 +1506,7 @@ function bfRefreshDashboard_(rows){
   s.getRange('G14').setValue('WANTS    '+bfBar_(b.wants,b.wantsBudget));
   s.getRange('A16').setValue('SAVING PLAN  '+bfRp_(b.planned[2])+'  ·  FUND ALLOCATED '+bfRp_(b.netContrib));
   const iv=bfInvestPlan_(idx),mi=iv.months[month];
-  s.getRange('G16').setValue('INVESTMENT PLAN  '+bfRp_(b.planned[3])+(mi?'  ·  DISETOR '+bfRp_(mi.covered)+(mi.due>0?'  ·  KURANG '+bfRp_(mi.due):''):'')+
+  s.getRange('G16').setValue('INVESTMENT PLAN  '+bfRp_(mi?mi.plan:b.planned[3])+(mi?'  ·  DISETOR '+bfRp_(mi.covered)+(mi.due>0?'  ·  KURANG '+bfRp_(mi.due):''):'')+
     (iv.due-(mi?mi.due:0)>0?'  ·  bulan lain kurang '+bfRp_(iv.due-(mi?mi.due:0)):''));
   s.getRange('A17').setValue((b.netContrib>b.savingLimit?'⚠ Saving melebihi rencana '+bfRp_(b.netContrib-b.savingLimit):'Sisa rencana saving '+bfRp_(b.savingLimit-b.netContrib))+
     (b.wantsCut>0?'  ·  Jatah Wants '+bfRp_(b.planned[1])+' dipotong '+bfRp_(b.wantsCut)+' (defisit bulan lalu)':''));
@@ -1682,7 +1712,7 @@ function bfMiniAppData_(rows,month){
     budget:{income:b.income,spent:b.spent,cashFlow:b.cashFlow,planned:b.planned,ratio:bfRatioAt_(idx,month===now?today:month+'-31'),
       needs:b.needs,wants:b.wants,unknown:b.unknown,wantsBudget:b.wantsBudget,wantsCut:b.wantsCut,wantsCarryIn:b.wantsCarryIn,
       netContrib:b.netContrib,savingLimit:b.savingLimit,fundSpent:b.fundSpent,swept:c.swept,sweep:c.sweep,subcategories:subs,
-      invest:{plan:b.planned[3],tracked:!!mi,covered:mi?mi.covered:0,due:mi?mi.due:0,dueAll:iv.due,surplus:iv.surplus,
+      invest:{plan:mi?mi.plan:b.planned[3],tracked:!!mi,covered:mi?mi.covered:0,due:mi?mi.due:0,dueAll:iv.due,surplus:iv.surplus,
         carryIn:mi?mi.carryIn:0,totalPlan:mi?mi.totalPlan:b.planned[3],totalCovered:mi?mi.totalCovered:0,totalDue:mi?mi.totalDue:b.planned[3]}},
     attention:{count:unc.length,total:unc.reduce(function(n,r){return n+r.amount;},0)},
     uncategorized:unc.slice().reverse().map(bfMiniTx_),
@@ -1723,9 +1753,7 @@ function bfMiniWrite_(rows,action,p){
       return {events:[bfNew_('Income',desc,amount,{category:'Income',subcategory:'Income',at:at,meta:{allocation:alloc}})],toast:'Pemasukan dicatat'};
     }
     if(kind==='InvestmentBuy'){
-      bfAssert_(state.hasOpening,'Atur /saldoawal terlebih dahulu.');
-      bfAssert_(state.free>=amount,'Uang bebas tidak cukup ('+bfRp_(state.free)+').');
-      return {events:[bfNew_('InvestmentBuy','Setor investasi',amount,{category:'Investment',at:at})],toast:'Setoran investasi dicatat'};
+      return {events:bfInvestBuyEvents_(state,amount,at),toast:'Setoran investasi dicatat'};
     }
     if(kind==='InvestmentSell'){
       bfAssert_(state.hasOpening,'Atur /saldoawal terlebih dahulu.');
@@ -1806,7 +1834,7 @@ function bfMiniWrite_(rows,action,p){
   if(action==='fund_create'){
     const name=bfName_(p.name||'');
     bfAssert_(bfValidName_(name),'Nama fund tidak valid (maks. 60 karakter).');
-    bfAssert_(name!=='emergency','Fund Emergency sudah ada secara default.');
+    bfAssert_(name!=='emergency'&&name!==BF.investFund,'Fund '+bfFundLabel_(name)+' dikelola otomatis.');
     let target=0;
     if(p.target!==null&&p.target!==undefined&&String(p.target).trim()!==''&&Number(p.target)!==0){
       target=requirePos(p.target,'Target fund harus lebih dari 0.');
@@ -1816,6 +1844,7 @@ function bfMiniWrite_(rows,action,p){
   if(action==='fund_target'){
     const name=bfName_(p.name||''),s=bfAccounts_(idx);
     bfAssert_(bfValidName_(name),'Nama fund tidak valid.');
+    bfAssert_(name!==BF.investFund,'Siap Invest tidak memakai target manual.');
     bfAssert_(name==='emergency'||(!!s.funds[name]&&!s.funds[name].closed),'Fund belum ada atau sudah ditutup.');
     let target=0;
     if(p.target!==null&&p.target!==undefined&&String(p.target).trim()!==''&&Number(p.target)!==0){
@@ -1827,6 +1856,7 @@ function bfMiniWrite_(rows,action,p){
   if(action==='fund_allocate'){
     const name=bfName_(p.name||''),amt=requirePos(p.amount),s=bfAccounts_(idx);
     bfAssert_(s.hasOpening,'Atur /saldoawal terlebih dahulu.');
+    bfAssert_(name!==BF.investFund,'Siap Invest terisi otomatis dari kelebihan Emergency & sinking fund.');
     bfAssert_(name==='emergency'||(!!s.funds[name]&&!s.funds[name].closed),'Fund belum ada atau sudah ditutup.');
     bfAssert_(s.free>=amt,'Uang bebas tidak cukup ('+bfRp_(s.free)+').');
     if(name==='emergency'){
@@ -1960,7 +1990,8 @@ function doPost(e){
         if(specialReply){output=specialReply;} else {
           const events=bfNewEvents_(rawText,rows);
           const later=bfApply_(rows,events),monthly=bfBudget_(later,bfMonth_());
-          let details=events.map(function(x){
+          const visibleEvents=events.filter(function(x){return !(x.meta&&x.meta.forInvest);});
+          let details=visibleEvents.map(function(x){
             const sgn=x.kind==='Income'||x.kind==='InvestmentSell'?'+':x.kind==='Expense'||x.kind==='FundExpense'||x.kind==='InvestmentBuy'?'−':'';
             return bfHtml_(bfCap_(x.desc))+' · <b>'+sgn+bfRp_(x.amount)+'</b>'+
               (x.kind==='Expense'?' · <i>'+(x.category==='Uncategorized'?'belum berkategori':x.category)+'</i>':'');
@@ -1972,7 +2003,7 @@ function doPost(e){
             details+='\n\n<b>Budget '+bfMonth_()+'</b>\nNeeds '+bfRp_(monthly.planned[0])+' · Wants '+bfRp_(monthly.planned[1])+
               '\nSaving '+bfRp_(monthly.planned[2])+' · Invest '+bfRp_(monthly.planned[3]);
           }
-          if(events.some(function(x){return x.kind==='FundAllocation'||x.kind==='FundRelease';})){
+          if(visibleEvents.some(function(x){return x.kind==='FundAllocation'||x.kind==='FundRelease';})){
             const s=bfAccounts_(later), b=bfBudget_(later,bfMonth_());
             details+='\n\nFunds '+bfRp_(s.reserved)+' · Total '+bfRp_(s.total);
             if(b.netContrib>b.savingLimit)details+='\nMelebihi rencana Saving '+bfRp_(b.netContrib-b.savingLimit);
@@ -2560,10 +2591,8 @@ function bfGmailButton_(rows,tok,act){
     return {events:[ev],toast:'Pemasukan dicatat',label:'Dicatat · Pemasukan'};
   }
   if(act==='v'){
-    bfAssert_(state.hasOpening,'Atur /saldoawal dulu.');
-    bfAssert_(state.free>=pend.amount,'Uang bebas tidak cukup ('+bfRp_(state.free)+').');
-    const ev=bfNew_('InvestmentBuy','Setor investasi',pend.amount,{category:'Investment',at:pend.at,meta:{gmailId:pend.gmailId,source:pend.source}});
-    return {events:[ev],toast:'Setoran investasi dicatat',label:'Dicatat · Investasi'};
+    const evs=bfInvestBuyEvents_(state,pend.amount,pend.at,{gmailId:pend.gmailId,source:pend.source});
+    return {events:evs,toast:'Setoran investasi dicatat',label:'Dicatat · Investasi'};
   }
   throw new Error('Aksi tombol tidak dikenali.');
 }
@@ -2671,6 +2700,7 @@ function bfSyncGmail_(){
     if(allHandled){try{thread.addLabel(label);}catch(_){}}
   });
   props.setProperty('BF_GMAIL_SEEN',bfJson_(seen.slice(-150)));
+  try{bfAutoClosing_(chat,props);}catch(e){console.error('Auto closing via syncGmail: '+bfRedact_(e&&e.message||e));}
   return {checked:checked,sent:sent,ignored:ignored};
 }
 function syncGmail(){const r=bfSyncGmail_();console.log('syncGmail:',JSON.stringify(r));return r;}

@@ -292,7 +292,7 @@ function dayHead(iso,today){
   var d=new Date(iso+'T12:00:00'),rel=dayLabel(iso,today),full=DAYS[d.getDay()]+', '+Number(iso.slice(8,10))+' '+MONTHS[Number(iso.slice(5,7))-1];
   return rel==='Hari ini'||rel==='Kemarin'?rel+' · '+full:full;
 }
-function title(s){s=String(s||'');return s==='emergency'?'Emergency':s.charAt(0).toUpperCase()+s.slice(1);}
+function title(s){s=String(s||'');return s==='emergency'?'Emergency':s==='siap invest'?'Siap Invest':s.charAt(0).toUpperCase()+s.slice(1);}
 function parseInputAmount(raw){
   var s=String(raw||'').trim().toLowerCase().replace(/^rp\.?\s*/,'');
   var m=s.match(/^([\d.,]+)\s*(k|rb|ribu|jt|juta)?$/);
@@ -404,7 +404,10 @@ function demoMutate(action,p,month){
     } else if(p.kind==='Income'){
       DEMO_STATE.tx.unshift(dtx(id,at,p.desc||'Pemasukan',amt,'Income','Income'));DEMO_STATE.total+=amt;
     } else if(p.kind==='InvestmentBuy'){
-      if(amt>free)throw new Error('Uang bebas tidak cukup.');
+      var siap=DEMO_STATE.funds.filter(function(x){return x.name==='siap invest';})[0];
+      var fromSiap=siap?Math.min(amt,siap.balance):0;
+      if(amt-fromSiap>free)throw new Error('Uang bebas tidak cukup.');
+      if(fromSiap>0){siap.balance-=fromSiap;DEMO_STATE.tx.unshift(dtx(id+':r',at,'Pakai Siap Invest',fromSiap,'FundRelease','Investment','','siap invest'));if(siap.balance===0)DEMO_STATE.funds=DEMO_STATE.funds.filter(function(x){return x.name!=='siap invest';});}
       DEMO_STATE.tx.unshift(dtx(id,at,'Setor investasi',amt,'InvestmentBuy','Investment'));DEMO_STATE.total-=amt;
     } else if(p.kind==='InvestmentSell'){
       DEMO_STATE.tx.unshift(dtx(id,at,'Tarik investasi',amt,'InvestmentSell','Investment'));DEMO_STATE.total+=amt;
@@ -467,14 +470,18 @@ function demoMutate(action,p,month){
         var need=Math.max(0,f.target-f.balance);
         if(need>0){var fill=Math.min(need,rem);f.balance+=fill;plan.push({fund:f.name,amount:fill});rem-=fill;}
         if(rem>0){
-          var cands=DEMO_STATE.funds.filter(function(x){return x.name!=='emergency'&&x.target&&x.target>0&&x.balance<x.target;})
+          var cands=DEMO_STATE.funds.filter(function(x){return x.name!=='emergency'&&x.name!=='siap invest'&&x.target&&x.target>0&&x.balance<x.target;})
             .sort(function(x,y){var gx=x.target-x.balance,gy=y.target-y.balance;return gx!==gy?gx-gy:x.name.localeCompare(y.name);});
           for(var i=0;i<cands.length&&rem>0;i++){
             var fn=Math.min(cands[i].target-cands[i].balance,rem);
             cands[i].balance+=fn;plan.push({fund:cands[i].name,amount:fn});rem-=fn;
           }
         }
-        if(rem>0){f.balance+=rem;if(plan.length&&plan[0].fund==='emergency')plan[0].amount+=rem;else plan.push({fund:'emergency',amount:rem});}
+        if(rem>0){
+          var siapF=DEMO_STATE.funds.filter(function(x){return x.name==='siap invest';})[0];
+          if(siapF)siapF.balance+=rem;else DEMO_STATE.funds.push({name:'siap invest',balance:rem,target:null});
+          plan.push({fund:'siap invest',amount:rem});
+        }
         plan.forEach(function(pl,idx){DEMO_STATE.tx.unshift(dtx(id+':'+idx,at,'Alokasi '+pl.fund,pl.amount,'FundAllocation','Fund','',pl.fund));});
         return Object.assign(demoBuild(month),{toast:plan.length===1?'Dialokasikan ke '+plan[0].fund:'Dialokasikan ('+plan.map(function(x){return title(x.fund)+' '+rp(x.amount);}).join(' · ')+')'});
       }
@@ -763,11 +770,13 @@ function renderFunds(d){
   h+='<section class="stack" style="gap:10px"><div class="row"><h2 style="padding-left:2px">Sinking Funds</h2><span class="small muted">'+funds.length+' aktif</span></div>';
   if(!funds.length)h+='<div class="card small muted">Belum ada fund.</div>';
   funds.forEach(function(f){
-    var em=f.name==='emergency';
+    var em=f.name==='emergency',si=f.name==='siap invest';
+    var clr=em?'var(--saving)':si?'var(--invest)':'var(--accent)';
+    var ico=em?IC.shield:si?IC.trend:IC.target;
     h+='<button type="button" class="card stack" style="gap:10px;text-align:left;cursor:pointer;width:100%" data-fund-open="'+esc(f.name)+'">'+
-      '<div class="row"><span class="bname"><span class="ic" style="width:34px;height:34px;color:'+(em?'var(--saving)':'var(--accent)')+'">'+(em?IC.shield:IC.target)+'</span>'+esc(title(f.name))+'</span>'+
+      '<div class="row"><span class="bname"><span class="ic" style="width:34px;height:34px;color:'+clr+'">'+ico+'</span>'+esc(title(f.name))+'</span>'+
       '<span class="amt num"><strong>'+rp(f.balance)+'</strong>'+(f.target?' / '+rp(f.target):'')+'</span></div>'+
-      (f.target?bar(Math.min(f.balance,f.target),f.target,em?'var(--saving)':'var(--accent)',false):'')+'</button>';
+      (f.target?bar(Math.min(f.balance,f.target),f.target,clr,false):'')+'</button>';
   });
   h+='</section>';
 
@@ -952,7 +961,7 @@ function openSubSheet(subName){
 }
 
 function openAllocateSheet(defaultName){
-  var funds=(state.home&&state.home.funds)||[];
+  var funds=((state.home&&state.home.funds)||[]).filter(function(f){return f.name!=='siap invest';});
   if(!funds.length){toast('Belum ada fund.');return;}
   var cur=defaultName||funds[0].name;
   openSheet('<h2>Alokasi ke Fund</h2><form id="aForm" class="stack" style="gap:12px">'+
@@ -988,16 +997,25 @@ function openFundCreateSheet(){
 function openFundSheet(name){
   var f=(state.home.funds||[]).filter(function(x){return x.name===name;})[0];
   if(!f)return;
-  var em=f.name==='emergency';
-  var tabs=[['alloc','Alokasi'],['rel','Tarik'],['buy','Belanja'],em?['target','Target']:['manage','Atur']];
+  var em=f.name==='emergency',si=f.name==='siap invest';
+  var tabs=si?[['invest','Setor'],['rel','Tarik']]:[['alloc','Alokasi'],['rel','Tarik'],['buy','Belanja'],em?['target','Target']:['manage','Atur']];
   openSheet('<div class="row"><h2>'+esc(title(f.name))+'</h2><span class="num" style="font-weight:700">'+rp(f.balance)+'</span></div>'+
     '<div class="seg" id="fTabs" style="grid-template-columns:repeat('+tabs.length+',minmax(0,1fr))">'+
     tabs.map(function(t,i){return '<button type="button" data-ft="'+t[0]+'" class="'+(i===0?'active':'')+'">'+t[1]+'</button>';}).join('')+'</div>'+
     '<div id="fBody"></div>');
-  var cur='alloc';
+  var cur=tabs[0][0];
   function draw(){
     var b=document.getElementById('fBody');
-    if(cur==='alloc'||cur==='rel'){
+    if(cur==='invest'){
+      b.innerHTML='<form id="fInv" class="stack" style="gap:12px"><div class="field"><label>Nominal Setor Investasi</label><input class="inp" name="amount" value="'+esc(String(f.balance||''))+'" placeholder="50k" required></div>'+
+        '<button type="submit" class="btn">Catat Setor Investasi</button></form>';
+      document.getElementById('fInv').addEventListener('submit',function(ev){
+        ev.preventDefault();
+        var amt=parseInputAmount(new FormData(ev.target).get('amount'));
+        if(!(amt>0)){toast('Nominal tidak valid.');return;}
+        runMutation('create',{kind:'InvestmentBuy',amount:amt});
+      });
+    } else if(cur==='alloc'||cur==='rel'){
       b.innerHTML='<form id="fAct" class="stack" style="gap:12px"><div class="field"><label>Nominal</label><input class="inp" name="amount" placeholder="50k" required></div>'+
         '<button type="submit" class="btn">'+(cur==='alloc'?'Alokasikan ke '+esc(title(f.name)):'Tarik ke Uang Bebas')+'</button></form>';
       document.getElementById('fAct').addEventListener('submit',function(ev){
