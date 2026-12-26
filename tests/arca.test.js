@@ -994,3 +994,56 @@ test('13. Smart QRIS categorization, concise auto-naming, reply-to-card, and lea
   const rulesAfter = h.ctx.bfRules_(h.ctx.bfAll_());
   assert.equal(rulesAfter['berkah jaya'], undefined);
 });
+
+test('14. Emergency target & auto-spillover to sinking funds (smallest gap first) on allocate & closing', () => {
+  const h = createHarness({ now: '2026-09-10T05:00:00Z' });
+  h.sendText('/saldoawal 2000000');
+  h.sendText('2026-09-01 gajian 1000000'); // Needs 200k, Wants 200k, Saving 500k, Invest 100k
+  h.sendText('2026-09-05 makan 100000'); // Needs left 100k, Wants left 200k -> Sep sweep = 300k
+
+  // Set Emergency + 2 sinking funds (hp has smaller gap 100k < kursi 300k)
+  h.sendText('target emergency 500k');
+  h.sendText('target hp 100k');
+  h.sendText('target kursi 300k');
+
+  // 1. Manual allocation 650k to emergency -> fills emergency 500k, hp 100k, kursi 50k
+  h.sendText('alokasi emergency 650k');
+  let funds = h.ctx.bfFunds_(h.ctx.bfAll_());
+  assert.equal(funds.emergency.balance, 500000);
+  assert.equal(funds.hp.balance, 100000);
+  assert.equal(funds.kursi.balance, 50000);
+
+  // 2. Closing sweep in Oct for Sep (300k) -> fills kursi remaining 250k, leftover 50k goes to emergency
+  h.setNow('2026-10-05T05:00:00Z');
+  const sweepRes = h.sendText('/closing sweep');
+  assert.match(sweepRes.text, /Kursi Rp250\.000/);
+  assert.match(sweepRes.text, /Emergency Rp50\.000/);
+  funds = h.ctx.bfFunds_(h.ctx.bfAll_());
+  assert.equal(funds.kursi.balance, 300000);
+  assert.equal(funds.emergency.balance, 550000);
+
+  // 3. Add late Sep expense 100k (Needs left becomes 0 -> sweep drops 300k -> 200k) and run /closing ulang
+  h.sendText('2026-09-20 makan siang 100000');
+  const recalcRes = h.sendText('/closing ulang');
+  assert.match(recalcRes.text, /Closing diperbarui/);
+  assert.match(recalcRes.text, /Kursi Rp200\.000/);
+  funds = h.ctx.bfFunds_(h.ctx.bfAll_());
+  assert.equal(funds.kursi.balance, 250000); // 50k manual + 200k sweep
+  assert.equal(funds.emergency.balance, 500000); // post-cancel recalculation does not keep old 50k
+
+  // 4. Mini App fund_target updates Emergency target & fund_allocate spills into new fund
+  const initData = h.signInitData(1001);
+  let res = h.callMini({ initData, action: 'fund_target', payload: { name: 'emergency', target: 800000 } });
+  assert.equal(res.ok, true);
+  assert.equal(res.funds.filter((f) => f.name === 'emergency')[0].target, 800000);
+
+  res = h.callMini({ initData, action: 'fund_create', payload: { name: 'liburan', target: 400000 } });
+  assert.equal(res.ok, true);
+  // kursi gap is 50k (< liburan gap 400k), emergency gap is 300k -> 400k fills emergency 300k + kursi 50k + liburan 50k
+  res = h.callMini({ initData, action: 'fund_allocate', payload: { name: 'emergency', amount: 400000 } });
+  assert.equal(res.ok, true);
+  const byName = Object.fromEntries(res.funds.map((f) => [f.name, f.balance]));
+  assert.equal(byName.emergency, 800000);
+  assert.equal(byName.kursi, 300000);
+  assert.equal(byName.liburan, 50000);
+});

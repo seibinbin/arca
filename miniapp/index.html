@@ -451,10 +451,35 @@ function demoMutate(action,p,month){
     if(ex)ex.target=tgt;else DEMO_STATE.funds.push({name:nm,balance:0,target:tgt});
     return Object.assign(demoBuild(month),{toast:'Fund '+nm+' disimpan'});
   }
+  if(action==='fund_target'){
+    var tf=DEMO_STATE.funds.filter(function(x){return x.name===p.name;})[0];
+    if(!tf)throw new Error('Fund tidak ditemukan.');
+    tf.target=p.target&&Number(p.target)>0?Number(p.target):null;
+    return Object.assign(demoBuild(month),{toast:tf.target?'Target '+tf.name+' disimpan':'Target '+tf.name+' dihapus'});
+  }
   if(action==='fund_allocate'||action==='fund_release'||action==='fund_expense'){
     var f=DEMO_STATE.funds.filter(function(x){return x.name===p.name;})[0],a=Number(p.amount);
     if(!f||!(a>0))throw new Error('Nominal atau fund tidak valid.');
-    if(action==='fund_allocate'){if(a>free)throw new Error('Uang bebas tidak cukup.');f.balance+=a;DEMO_STATE.tx.unshift(dtx(id,at,'Alokasi '+f.name,a,'FundAllocation','Fund','',f.name));}
+    if(action==='fund_allocate'){
+      if(a>free)throw new Error('Uang bebas tidak cukup.');
+      if(f.name==='emergency'&&f.target&&f.target>0){
+        var rem=a,plan=[];
+        var need=Math.max(0,f.target-f.balance);
+        if(need>0){var fill=Math.min(need,rem);f.balance+=fill;plan.push({fund:f.name,amount:fill});rem-=fill;}
+        if(rem>0){
+          var cands=DEMO_STATE.funds.filter(function(x){return x.name!=='emergency'&&x.target&&x.target>0&&x.balance<x.target;})
+            .sort(function(x,y){var gx=x.target-x.balance,gy=y.target-y.balance;return gx!==gy?gx-gy:x.name.localeCompare(y.name);});
+          for(var i=0;i<cands.length&&rem>0;i++){
+            var fn=Math.min(cands[i].target-cands[i].balance,rem);
+            cands[i].balance+=fn;plan.push({fund:cands[i].name,amount:fn});rem-=fn;
+          }
+        }
+        if(rem>0){f.balance+=rem;if(plan.length&&plan[0].fund==='emergency')plan[0].amount+=rem;else plan.push({fund:'emergency',amount:rem});}
+        plan.forEach(function(pl,idx){DEMO_STATE.tx.unshift(dtx(id+':'+idx,at,'Alokasi '+pl.fund,pl.amount,'FundAllocation','Fund','',pl.fund));});
+        return Object.assign(demoBuild(month),{toast:plan.length===1?'Dialokasikan ke '+plan[0].fund:'Dialokasikan ('+plan.map(function(x){return title(x.fund)+' '+rp(x.amount);}).join(' · ')+')'});
+      }
+      f.balance+=a;DEMO_STATE.tx.unshift(dtx(id,at,'Alokasi '+f.name,a,'FundAllocation','Fund','',f.name));
+    }
     else if(action==='fund_release'){if(a>f.balance)throw new Error('Saldo fund tidak cukup.');f.balance-=a;DEMO_STATE.tx.unshift(dtx(id,at,'Tarik '+f.name,a,'FundRelease','Fund','',f.name));}
     else{if(a>f.balance)throw new Error('Saldo fund tidak cukup.');f.balance-=a;DEMO_STATE.total-=a;DEMO_STATE.tx.unshift(dtx(id,at,p.desc||'Belanja '+f.name,a,'FundExpense',p.category||'Needs',p.subcategory||demoSub(p.desc),f.name));}
     return Object.assign(demoBuild(month),{toast:'Fund diperbarui'});
@@ -694,8 +719,7 @@ function renderBudget(d){
 
 function renderHistory(d){
   var h=monthNav(d),tx=d.transactions||[];
-  var inn=0,out=0;
-  tx.forEach(function(r){var s=cashSign(r),a=Math.abs(r.amount);if(s>0)inn+=a;else if(s<0)out+=a;});
+  var b=d.budget||{},inn=b.income||0,out=b.spent||0;
   h+='<div class="grid3"><div class="stat"><span class="small muted">Transaksi</span><span class="v num">'+tx.length+'</span></div>'+
     '<div class="stat"><span class="small muted">Masuk</span><span class="v num pos">'+rpShort(inn,false)+'</span></div>'+
     '<div class="stat"><span class="small muted">Keluar</span><span class="v num">'+rpShort(out,false)+'</span></div></div>';
@@ -965,7 +989,7 @@ function openFundSheet(name){
   var f=(state.home.funds||[]).filter(function(x){return x.name===name;})[0];
   if(!f)return;
   var em=f.name==='emergency';
-  var tabs=[['alloc','Alokasi'],['rel','Tarik'],['buy','Belanja']].concat(em?[]:[['close','Tutup']]);
+  var tabs=[['alloc','Alokasi'],['rel','Tarik'],['buy','Belanja'],em?['target','Target']:['manage','Atur']];
   openSheet('<div class="row"><h2>'+esc(title(f.name))+'</h2><span class="num" style="font-weight:700">'+rp(f.balance)+'</span></div>'+
     '<div class="seg" id="fTabs" style="grid-template-columns:repeat('+tabs.length+',minmax(0,1fr))">'+
     tabs.map(function(t,i){return '<button type="button" data-ft="'+t[0]+'" class="'+(i===0?'active':'')+'">'+t[1]+'</button>';}).join('')+'</div>'+
@@ -994,11 +1018,26 @@ function openFundSheet(name){
         runMutation('fund_expense',{name:f.name,desc:String(fd.get('desc')||'').trim(),amount:amt});
       });
     } else {
-      var msg=f.balance>0?'Sisa <strong>'+rp(f.balance)+'</strong> akan dikembalikan ke uang bebas lalu fund ditutup.':'Fund akan dihapus dari daftar aktif.';
-      b.innerHTML='<div class="stack" style="gap:12px"><div class="card small">'+msg+'</div>'+
-        '<button type="button" class="btn danger" id="fCloseBtn">Tutup Fund '+esc(title(f.name))+'</button></div>';
-      document.getElementById('fCloseBtn').addEventListener('click',function(){
-        runMutation('fund_close',{name:f.name,confirm:true});
+      var targetForm='<form id="fTgt" class="stack" style="gap:12px">'+
+        '<div class="field"><label>Nominal target (kosongkan = tanpa target)</label><input class="inp" name="target" value="'+esc(f.target?String(f.target):'')+'" placeholder="cth. 5jt"></div>'+
+        '<button type="submit" class="btn">Simpan Target</button></form>';
+      if(em){
+        b.innerHTML=targetForm;
+      } else {
+        var msg=f.balance>0?'Sisa <strong>'+rp(f.balance)+'</strong> akan dikembalikan ke uang bebas lalu fund ditutup.':'Fund akan dihapus dari daftar aktif.';
+        b.innerHTML='<div class="stack" style="gap:14px">'+targetForm+
+          '<div class="stack" style="gap:10px;padding-top:10px;border-top:1px solid var(--divider)"><div class="card small">'+msg+'</div>'+
+          '<button type="button" class="btn danger" id="fCloseBtn">Tutup Fund '+esc(title(f.name))+'</button></div></div>';
+        document.getElementById('fCloseBtn').addEventListener('click',function(){
+          runMutation('fund_close',{name:f.name,confirm:true});
+        });
+      }
+      document.getElementById('fTgt').addEventListener('submit',function(ev){
+        ev.preventDefault();
+        var rawT=String(new FormData(ev.target).get('target')||'').trim();
+        var tgt=rawT?parseInputAmount(rawT):0;
+        if(rawT&&(tgt===null||tgt<0)){toast('Target tidak valid.');return;}
+        runMutation('fund_target',{name:f.name,target:tgt});
       });
     }
   }
