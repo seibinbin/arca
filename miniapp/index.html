@@ -38,7 +38,7 @@ h2{font-size:17px}h3{font-size:15px}
 /* header */
 .topbar{display:flex;align-items:center;justify-content:space-between;padding:2px 2px 0}
 .brand{display:flex;align-items:center;gap:10px}
-.brand-logo{width:28px;height:28px;border-radius:9px;background:var(--surface);border:1px solid var(--border);display:inline-flex;align-items:center;justify-content:center;flex:none}
+.brand-logo{width:32px;height:32px;border-radius:10px;overflow:hidden;border:1px solid rgba(255,255,255,.1);display:inline-flex;align-items:center;justify-content:center;flex:none}
 .brand-mark{font-size:21px;font-weight:800;letter-spacing:-.4px}
 .pill{display:inline-flex;align-items:center;height:30px;padding:0 12px;border-radius:999px;background:var(--surface);border:1px solid var(--border);font-size:12px;font-weight:600;color:var(--muted)}
 .iconbtn{width:36px;height:36px;border-radius:999px;border:1px solid var(--border);background:var(--surface);display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--text)}
@@ -637,8 +637,8 @@ function budgetCard(d,compact){
 /* ---------- screens ---------- */
 function renderHome(d){
   var s=d.saldo,b=d.budget,h='';
-  var logo='<span class="brand-logo" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 64 64" fill="none"><path d="M19 47V29.5C19 22.0442 24.8203 16 32 16C39.1797 16 45 22.0442 45 29.5V47" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round"/><circle cx="32" cy="31" r="5" fill="#6578C8"/><path d="M24.5 41.5H39.5" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round"/></svg></span>';
-  h+='<div class="topbar"><div class="brand">'+logo+'<span class="brand-mark">Arca</span><span class="pill">'+monthName(d.current)+'</span></div>'+
+  var logo='<span class="brand-logo" aria-label="Arca"><svg width="32" height="32" viewBox="0 0 64 64" fill="none"><defs><linearGradient id="arcaBg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#293154"/><stop offset="100%" stop-color="#14182B"/></linearGradient><linearGradient id="arcaSheen" x1="0" y1="0" x2="64" y2="42" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient><mask id="arcaVaultMask"><rect width="64" height="64" fill="white"/><circle cx="32" cy="29.5" r="6" fill="black"/><path d="M27.8 32.5 H36.2 L38.5 52 H25.5 Z" fill="black"/></mask></defs><rect width="64" height="64" fill="url(#arcaBg)"/><rect width="64" height="64" fill="url(#arcaSheen)"/><path d="M16.5 47 V29 C16.5 20.16 23.44 13 32 13 C40.56 13 47.5 20.16 47.5 29 V47 C47.5 49.21 45.71 51 43.5 51 H20.5 C18.29 51 16.5 49.21 16.5 47 Z" fill="#FFFFFF" mask="url(#arcaVaultMask)"/></svg></span>';
+  h+='<div class="topbar"><div class="brand">'+logo+'<span class="pill">'+monthName(d.current)+'</span></div>'+
     '<button type="button" class="iconbtn'+(state.loading?' spin':'')+'" data-act="refresh" aria-label="Muat ulang">'+IC.refresh+'</button></div>';
   if(!s.hasOpening){
     return h+'<section class="card center"><h2>Belum ada saldo awal</h2><p class="small muted">Kirim <code>/saldoawal 1500000</code> di chat bot untuk mulai mencatat.</p></section>';

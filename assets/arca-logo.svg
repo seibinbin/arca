@@ -1,13 +1,20 @@
 <svg width="512" height="512" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <radialGradient id="arca-glow" cx="50%" cy="28%" r="65%">
-      <stop offset="0%" stop-color="#6578C8" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#0C0C0C" stop-opacity="0"/>
-    </radialGradient>
+    <linearGradient id="arcaBg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#293154"/>
+      <stop offset="100%" stop-color="#14182B"/>
+    </linearGradient>
+    <linearGradient id="arcaSheen" x1="0" y1="0" x2="64" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="arcaVaultMask">
+      <rect width="64" height="64" fill="white"/>
+      <circle cx="32" cy="29.5" r="6" fill="black"/>
+      <path d="M27.8 32.5 H36.2 L38.5 52 H25.5 Z" fill="black"/>
+    </mask>
   </defs>
-  <rect width="64" height="64" fill="#0C0C0C"/>
-  <rect width="64" height="64" fill="url(#arca-glow)"/>
-  <path d="M19 47V29.5C19 22.0442 24.8203 16 32 16C39.1797 16 45 22.0442 45 29.5V47" stroke="#FFFFFF" stroke-width="5.6" stroke-linecap="round"/>
-  <circle cx="32" cy="31" r="4.8" fill="#6578C8"/>
-  <path d="M24.5 41.5H39.5" stroke="#FFFFFF" stroke-width="4.4" stroke-linecap="round"/>
+  <rect width="64" height="64" fill="url(#arcaBg)"/>
+  <rect width="64" height="64" fill="url(#arcaSheen)"/>
+  <path d="M16.5 47 V29 C16.5 20.16 23.44 13 32 13 C40.56 13 47.5 20.16 47.5 29 V47 C47.5 49.21 45.71 51 43.5 51 H20.5 C18.29 51 16.5 49.21 16.5 47 Z" fill="#FFFFFF" mask="url(#arcaVaultMask)"/>
 </svg>
