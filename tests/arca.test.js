@@ -6,9 +6,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 const CODE_PATH = path.join(__dirname, '..', 'apps-script', 'Code.gs');
+const RECEIPT_PATH = path.join(__dirname, '..', 'apps-script', 'Receipt.gs');
 const CODE_SRC = fs.readFileSync(CODE_PATH, 'utf8');
+const RECEIPT_SRC = fs.readFileSync(RECEIPT_PATH, 'utf8');
 
 function colIndex(letters) {
   let n = 0;
@@ -131,6 +134,7 @@ function createHarness(opts) {
   }, opts.props || {});
 
   const sentMessages = [];
+  const sentPhotos = [];
   const callbackAnswers = [];
   const editedMarkups = [];
   let msgSeq = 100;
@@ -189,7 +193,34 @@ function createHarness(opts) {
     Utilities: {
       formatDate: formatTz,
       getUuid: () => crypto.randomUUID(),
-      newBlob: (s) => ({ getBytes: () => Buffer.from(String(s), 'utf8') }),
+      base64Decode: (s) => Array.from(Buffer.from(String(s), 'base64')).map((b) => (b > 127 ? b - 256 : b)),
+      newBlob: (data, contentType, name) => {
+        const buf = Array.isArray(data)
+          ? Buffer.from(data.map((b) => b & 255))
+          : Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
+        return {
+          _buf: buf,
+          getBytes: () => Array.from(buf).map((b) => (b > 127 ? b - 256 : b)),
+          getContentType: () => contentType || 'application/octet-stream',
+          getName: () => name || ''
+        };
+      },
+      gzip: (blob) => {
+        const out = zlib.gzipSync(blob._buf || Buffer.from(blob.getBytes().map((b) => b & 255)));
+        return {
+          _buf: out,
+          getBytes: () => Array.from(out).map((b) => (b > 127 ? b - 256 : b)),
+          getContentType: () => 'application/gzip'
+        };
+      },
+      ungzip: (blob) => {
+        const out = zlib.gunzipSync(blob._buf || Buffer.from(blob.getBytes().map((b) => b & 255)));
+        return {
+          _buf: out,
+          getBytes: () => Array.from(out).map((b) => (b > 127 ? b - 256 : b)),
+          getContentType: () => 'application/octet-stream'
+        };
+      },
       computeHmacSha256Signature: (dataBytes, keyBytes) => {
         const buf = crypto.createHmac('sha256', Buffer.from(keyBytes)).update(Buffer.from(dataBytes)).digest();
         return Array.from(buf).map((b) => (b > 127 ? b - 256 : b));
@@ -198,6 +229,15 @@ function createHarness(opts) {
     UrlFetchApp: {
       fetch: (url, req) => {
         const method = url.split('/').pop();
+        if (method === 'sendPhoto') {
+          const messageId = ++msgSeq;
+          const p = req.payload || {};
+          const markup = typeof p.reply_markup === 'string' ? JSON.parse(p.reply_markup) : p.reply_markup;
+          const rec = { message_id: messageId, chat_id: p.chat_id, caption: p.caption, text: p.caption, photo: p.photo, reply_markup: markup };
+          sentPhotos.push(rec);
+          sentMessages.push(rec);
+          return { getContentText: () => JSON.stringify({ ok: true, result: { message_id: messageId } }), getResponseCode: () => 200 };
+        }
         const body = JSON.parse(req.payload || '{}');
         if (method === 'sendMessage') {
           const messageId = ++msgSeq;
@@ -236,6 +276,7 @@ function createHarness(opts) {
 
   vm.createContext(sandbox);
   vm.runInContext(CODE_SRC, sandbox);
+  vm.runInContext(RECEIPT_SRC, sandbox);
   sandbox.bfNow_ = () => new Date(nowDate.getTime());
 
   let updateSeq = 500000000;
@@ -313,7 +354,7 @@ function createHarness(opts) {
   }
 
   return {
-    ctx: sandbox, sheets, props, sentMessages, callbackAnswers, editedMarkups,
+    ctx: sandbox, sheets, props, sentMessages, sentPhotos, callbackAnswers, editedMarkups,
     sendText, replyText, clickCallback, signInitData, callMini,
     setNow: (iso) => { nowDate = new Date(iso); }
   };
@@ -353,8 +394,10 @@ test('2. bfIndex_ single-pass projections match balances, budget, carryover, clo
   assert.equal(octBudget.wantsBudget, 300000);
 
   const sepClosing = h.ctx.bfClosing_(idx, '2026-09');
-  // Sep Needs left = 400k - 200k = 200k, Wants left = 0 -> sweep = 200k
-  assert.equal(sepClosing.sweep, 200000);
+  // Sep Saving left = 1,000k + Needs left = 200k + Wants left = 0 -> sweep = 1,200k
+  assert.equal(sepClosing.sweep, 1200000);
+  assert.equal(sepClosing.savingLeft, 1000000);
+  assert.equal(sepClosing.budgetPool, 200000);
 
   const iv = h.ctx.bfInvestPlan_(idx);
   assert.equal(iv.months['2026-09'].covered, 200000);
@@ -1029,7 +1072,7 @@ test('14. Emergency target & auto-spillover: Emergency → sinking funds → Sia
   // 3. Add late Sep expense 100k (Needs left becomes 0 -> sweep drops 300k -> 200k) and run /closing ulang
   h.sendText('2026-09-20 makan siang 100000');
   const recalcRes = h.sendText('/closing ulang');
-  assert.match(recalcRes.text, /Closing diperbarui/);
+  assert.match(recalcRes.text, /Closing September 2026/);
   assert.match(recalcRes.text, /Kursi Rp200\.000/);
   funds = h.ctx.bfFunds_(h.ctx.bfAll_());
   assert.equal(funds.kursi.balance, 250000); // 50k manual + 200k sweep
@@ -1082,25 +1125,79 @@ test('15. Auto-closing triggers automatically on day 1 via syncGmail and is idem
   h.sheets.Loans.getRange('A1').setValue('ARCA / LOANS');
   h.sendText('/saldoawal 2000000');
   h.sendText('2026-09-01 gajian 1000000'); // Needs 200k, Wants 200k, Saving 500k, Invest 100k
-  h.sendText('2026-09-05 makan 100000'); // Sep sweep = 300k
-  h.sendText('target emergency 200k'); // No sinking funds -> 200k Emergency, 100k Siap Invest!
+  h.sendText('2026-09-05 makan 100000'); // Saving 500k + Needs 100k + Wants 200k = 800k
+  h.sendText('target emergency 200k'); // No sinking funds -> 200k Emergency, 600k Siap Invest!
 
   // Move to day 1 of October (2026-10-01)
   h.setNow('2026-10-01T01:00:00Z'); // 08:00 WIB
   h.ctx.syncGmail();
 
-  const closingMsgs = h.sentMessages.filter((m) => /Closing September 2026/.test(m.text));
-  assert.equal(closingMsgs.length, 1);
-  assert.match(closingMsgs[0].text, /Emergency Rp200\.000/);
-  assert.match(closingMsgs[0].text, /Siap Invest Rp100\.000/);
+  assert.equal(h.sentPhotos.length, 1);
+  assert.equal(h.sentPhotos[0].photo.getContentType(), 'image/png');
+  assert.match(h.sentPhotos[0].caption, /Closing September 2026/);
+  assert.match(h.sentPhotos[0].caption, /Emergency Rp200\.000/);
+  assert.match(h.sentPhotos[0].caption, /Siap Invest Rp600\.000/);
 
   const funds = h.ctx.bfFunds_(h.ctx.bfAll_());
   assert.equal(funds.emergency.balance, 200000);
-  assert.equal(funds['siap invest'].balance, 100000);
+  assert.equal(funds['siap invest'].balance, 600000);
 
   // Subsequent dailyTick on the same day MUST be idempotent (no duplicate sweep/receipt)
   h.ctx.dailyTick();
-  const closingMsgsAfter = h.sentMessages.filter((m) => /Closing September 2026/.test(m.text));
-  assert.equal(closingMsgsAfter.length, 1);
-  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_())['siap invest'].balance, 100000);
+  assert.equal(h.sentPhotos.length, 1);
+  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_())['siap invest'].balance, 600000);
+});
+
+test('16. Closing v2 sweeps Saving + Needs left with invest reserve & configurable buffer, renders valid PNG receipt, and handles inline actions', () => {
+  const h = createHarness({ now: '2026-11-10T05:00:00Z' });
+  h.sendText('/saldoawal 1000000');
+  h.sendText('2026-11-01 gajian 1103000'); // Invest 110,300, Wants 220,600
+  h.sendText('2026-11-05 game steam 444600'); // Wants deficit = 224,000 -> wipes Dec Wants plan!
+  h.sendText('target emergency 500k');
+  h.sendText('alokasi emergency 500k');
+  h.sendText('target monitor 1000000');
+
+  h.setNow('2026-12-15T05:00:00Z');
+  h.sendText('2026-12-01 gajian 1120000'); // Needs 224k, Wants 224k (cut to 0), Saving 560k, Invest 112k
+  h.sendText('2026-12-10 makan siang 144500'); // Needs left = 79,500
+  h.sendText('2026-12-12 kopi 36000'); // Wants deficit = 36,000
+  h.sendText('2026-12-20 invest 215300'); // Total inv plan = 110,300 + 112,000 = 222,300 -> due = 7,000
+
+  // Adjust free cash to exact real-life scenario: 623,780
+  const cur = h.ctx.bfAccounts_(h.ctx.bfAll_());
+  const adjustTo = cur.reserved + 623780;
+  h.sendText('/sesuaikan ' + adjustTo);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).free, 623780);
+
+  // Move to 2027-01-01 and run closing sweep (default buffer 200k + invest reserve 7k)
+  h.setNow('2027-01-01T01:00:00Z');
+  const sweepOut = h.sendText('/closing 2026-12 sweep');
+  assert.equal(sweepOut.photo.getContentType(), 'image/png');
+  // Verify PNG signature, IHDR width=760, and valid zlib IDAT payload
+  const pngBuf = sweepOut.photo._buf;
+  assert.deepEqual(Array.from(pngBuf.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.equal(pngBuf.readUInt32BE(16), 760);
+
+  // Sweep = 623,780 - 7,000 (invest reserve) - 200,000 (buffer) = 416,780
+  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_()).monitor.balance, 416780);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).free, 207000);
+  assert.match(sweepOut.caption, /Monitor Rp416\.780/);
+
+  // Optional: dump sample receipt PNG for visual inspection during test runs
+  if (process.env.ARC_DUMP_PNG) {
+    fs.writeFileSync(process.env.ARC_DUMP_PNG, pngBuf);
+  }
+
+  // Test inline "Hapus defisit" button on closing receipt
+  const defCb = sweepOut.reply_markup.inline_keyboard[0].find((b) => b.callback_data.startsWith('c:def:')).callback_data;
+  h.clickCallback(defCb);
+  assert.equal(h.ctx.bfBudgetEff_(h.ctx.bfAll_(), '2026-12').wantsForgiven, true);
+
+  // Test /closing buffer 0 + /closing ulang -> sweeps 616,780, leaves exact 7,000 for Invest!
+  const bufRes = h.sendText('/closing buffer 0');
+  assert.match(bufRes.text, /Rp0/);
+  const reRes = h.sendText('/closing 2026-12 ulang');
+  assert.equal(reRes.photo.getContentType(), 'image/png');
+  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_()).monitor.balance, 616780);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).free, 7000);
 });

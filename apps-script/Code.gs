@@ -1,16 +1,16 @@
-/** Arca v2.4.0 — Google Apps Script. All .gs files share one global scope.
+/** Arca v2.5.0 — Google Apps Script. All .gs files share one global scope.
  * - Rebrand ke Arca dengan kompatibilitas penuh terhadap sheet Transactions/Dashboard/Analytics/Loans lama.
  * - Single-pass index (bfIndex_) agar kalkulasi ledger cepat meski baris ribuan.
  * - Siklus sinking fund lengkap: event FundClose + command `hapus fund <nama>` / `/hapusfund <nama>`.
  * - Target Emergency + auto-spillover: Emergency → sinking fund → Siap Invest (+ auto-tarik saat setor investasi).
- * - Auto-closing otomatis tiap tanggal 1 bulan baru (lewat dailyTick maupun trigger Gmail sync).
+ * - Closing v2: sapu Saving + sisa Needs/Wants (sisakan jatah Invest + buffer Bebas), struk PNG gelap + tombol inline.
  * - Edit, kategorikan, subkategori, & batal berdasarkan deskripsi (tanpa wajib hafal #ID) + inline picker.
  * - Aturan otomatis (/aturan) ikut mengingat alias merchant, kategori, & subkategori + kamus QRIS Indonesia.
  * - Rekonsiliasi saldo per kantong + snapshot (Mini App & /sesuaikan).
  * - Auto-baca email transaksi Gmail (wondr, Jago, BSI, Flip, deposit Pluang) -> konfirmasi 1-tap & balas kartu Telegram.
  * Format kolom sheet Transactions (A:M) tidak berubah. */
 const BF = {
-  name:'Arca', version:'2.4.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:1, investFund:'siap invest',
+  name:'Arca', version:'2.5.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:1, investFund:'siap invest', closingBuffer:200000,
   analytics:'Analytics', help:'README', defaultAccount:'Utama',
   headers:['Tanggal','Deskripsi','Nominal (Rp)','Kategori','Update ID','Jenis','Fund','Status','Akun','Subkategori','Tujuan','Meta JSON','Tanggal Efektif'],
   categories:['Needs','Wants','Uncategorized'],
@@ -318,9 +318,11 @@ function bfBudget_(rowsOrIdx,month){
     else if(r.kind==='LoanLend'||r.kind==='LoanRepay')debtFlow-=r.amount;
   });
   const spent=Object.values(categories).reduce(function(a,b){return a+b;},0);
+  const manualContrib=(contrib-swept)-released;
+  const extraFromBudget=Math.max(0,swept-Math.max(0,planned[2]-Math.max(0,manualContrib)));
   return {month:month,income:income,planned:planned,needs:needs,wants:wants,unknown:unknown,
     spent:spent,refund:refund,fundSpent:expenseFund,contrib:contrib,released:released,
-    netContrib:contrib-released,swept:swept, savingLimit:planned[2]+swept,
+    manualContrib:manualContrib,netContrib:contrib-released,swept:swept,savingLimit:planned[2]+extraFromBudget,
     needsLeft:planned[0]-needs,wantsLeft:planned[1]-wants,categories:categories,subcategories:subcats,
     cashFlow:income-spent,debtCashFlow:debtFlow};
 }
@@ -999,14 +1001,15 @@ function bfCallbackQuery_(payload){
     catch(e){console.error('Edit tombol: '+bfRedact_(e&&e.message||e));}
   };
   const id=String(payload.update_id),data=String(cq.data||'');
-  if(data==='k:ok'||data==='r:ok'||data==='a:ok'||data==='p:ok'||data==='g:ok'){answer('Sudah diproses.');return;}
+  if(data==='k:ok'||data==='r:ok'||data==='a:ok'||data==='p:ok'||data==='g:ok'||data==='c:ok'){answer('Sudah diproses.');return;}
   if(data==='r:x'){answer('Dibatalkan. Rasio tidak berubah.');edit({inline_keyboard:[[{text:'✕ Dibatalkan',callback_data:'r:ok'}]]});return;}
   const k=data.match(/^k:(\d+(?::\d+)?):(n|w)$/);
   const r=data.match(/^r:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(now|next)$/);
   const a=data.match(/^a:([a-f0-9]+):(ok|x)$/i);
   const p=data.match(/^p:([a-f0-9]+):(\d+(?::\d+)?|x)$/i);
   const g=data.match(/^g:([a-f0-9]+):(n|w|i|v|x)$/i);
-  if(!/^\d+$/.test(id)||(!k&&!r&&!a&&!p&&!g)){answer('Tombol tidak dikenali.',true);return;}
+  const c=data.match(/^c:(sw|re|def):(\d{4}-\d\d)$/);
+  if(!/^\d+$/.test(id)||(!k&&!r&&!a&&!p&&!g&&!c)){answer('Tombol tidak dikenali.',true);return;}
   let result=null,error=null,cancelled=false;
   const lock=LockService.getScriptLock();lock.waitLock(25000);
   try{
@@ -1033,6 +1036,8 @@ function bfCallbackQuery_(payload){
     } else if(g){
       result=bfGmailButton_(rows,g[1],g[2]);
       if(g[2]==='x')cancelled=true;
+    } else if(c){
+      result=bfClosingButton_(rows,c[1],c[2]);
     }
     if(result&&result.events&&result.events.length){bfCheckState_(bfApply_(rows,result.events));bfAppend_(result.events,id);}
   }catch(err){error=err;}
@@ -1049,6 +1054,10 @@ function bfCallbackQuery_(payload){
     if(!cancelled&&result.text)bfSend_(chatId,result.text);
   } else if(g){
     edit({inline_keyboard:[[{text:result.label,callback_data:'g:ok'}]]});
+  } else if(c){
+    edit({inline_keyboard:[[{text:result.label,callback_data:'c:ok'}]]});
+    if(result.photo)bfSendPhoto_(chatId,result.photo,result.caption,result.markup,result.text);
+    else if(result.text)bfSend_(chatId,result.text,result.markup);
   }
   if(result&&result.events&&result.events.length){try{const now=bfAll_();bfRefreshDashboard_(now);bfRefreshAnalytics_(now);bfRefreshLoans_(now);}catch(d){console.error('Dashboard refresh: '+bfRedact_(d&&d.stack||d));}}
 }
@@ -1130,14 +1139,68 @@ function bfBudgetEff_(rowsOrIdx,month){
   b.wantsDeficit=c?c.deficit:Math.max(0,b.wants-b.planned[1]);b.wantsForgiven=!!(c&&c.forgiven);
   return b;
 }
+function bfClosingBuffer_(){
+  const raw=PropertiesService.getScriptProperties().getProperty('BF_CLOSING_BUFFER');
+  if(raw===null||raw==='')return BF.closingBuffer;
+  const n=Number(raw);
+  return Number.isFinite(n)&&n>=0?Math.round(n):BF.closingBuffer;
+}
 function bfClosing_(rowsOrIdx,month){
-  const idx=bfIndex_(rowsOrIdx),b=bfBudgetEff_(idx,month),s=bfAccounts_(idx);
+  const idx=bfIndex_(rowsOrIdx),b=bfBudgetEff_(idx,month),s=bfAccounts_(idx),iv=bfInvestPlan_(idx);
   const sweeps=(idx.byMonth[month]||[]).filter(function(r){return r.kind==='Sweep'&&r.meta.month===month;});
   const swept=sweeps.reduce(function(n,r){return n+r.amount;},0);
   const needsLeft=b.planned[0]-b.needs,wantsLeft=b.wantsLeftEff,unknown=Math.max(0,b.unknown);
-  const pool=needsLeft+Math.max(0,wantsLeft);
-  const sweep=s.hasOpening?Math.min(Math.max(0,pool-unknown),Math.max(0,s.free+swept)):0;
-  return {month:month,rows:idx.raw,idx:idx,b:b,s:s,sweeps:sweeps,swept:swept,needsLeft:needsLeft,wantsLeft:wantsLeft,unknown:unknown,sweep:sweep};
+  const manualContrib=b.manualContrib!==undefined?b.manualContrib:(b.netContrib-b.swept);
+  const savingLeft=Math.max(0,b.planned[2]-Math.max(0,manualContrib));
+  const budgetPool=Math.max(0,(needsLeft+Math.max(0,wantsLeft))-unknown);
+  const sweepTarget=savingLeft+budgetPool;
+  const siapBal=(s.funds[BF.investFund]&&s.funds[BF.investFund].balance)||0;
+  const investReserve=Math.max(0,iv.due-siapBal);
+  const buffer=bfClosingBuffer_();
+  const available=Math.max(0,s.free+swept-investReserve-buffer);
+  const sweep=s.hasOpening?Math.min(sweepTarget,available):0;
+  return {month:month,rows:idx.raw,idx:idx,b:b,s:s,iv:iv,sweeps:sweeps,swept:swept,
+    needsLeft:needsLeft,wantsLeft:wantsLeft,unknown:unknown,
+    manualContrib:manualContrib,savingLeft:savingLeft,budgetPool:budgetPool,
+    sweepTarget:sweepTarget,investReserve:investReserve,buffer:buffer,
+    cappedByFree:sweep<sweepTarget,sweep:sweep};
+}
+function bfClosingCaption_(c,mode){
+  const b=c.b,amt=mode==='done'?c.swept:c.sweep;
+  const items=mode==='done'
+    ?c.sweeps.map(function(r){return {fund:r.fund||'emergency',amount:r.amount};})
+    :(amt>0?bfDistributeEmergencyOverflow_(c.s.funds,amt):[]);
+  const dest=items.length?(' '+bfHtml_(bfFormatSweepPlan_(items))):'';
+  const def=b.wantsDeficit>0&&!b.wantsForgiven?' · defisit Wants '+bfRp_(b.wantsDeficit):'';
+  return '<b>'+(mode==='done'?'Closing ':'Preview ')+bfHtml_(bfMonthName_(c.month))+'</b> · '+
+    (amt>0?('Sapu '+bfRp_(amt)+dest):'Tidak ada yang disapu')+def;
+}
+function bfClosingMarkup_(c,mode){
+  const b=c.b,m=c.month,now=bfMonth_(),row=[];
+  if(mode==='done'){
+    row.push({text:'Hitung ulang',callback_data:'c:re:'+m});
+    if(b.wantsDeficit>0&&!b.wantsForgiven)row.push({text:'Hapus defisit',callback_data:'c:def:'+m});
+  } else {
+    if(m<now&&!c.sweeps.length&&c.sweep>0)row.push({text:'Sapu '+bfRp_(c.sweep),callback_data:'c:sw:'+m});
+    else if(m<now&&c.sweeps.length&&c.sweep!==c.swept)row.push({text:'Hitung ulang',callback_data:'c:re:'+m});
+    if(m<now&&b.wantsDeficit>0&&!b.wantsForgiven)row.push({text:'Hapus defisit',callback_data:'c:def:'+m});
+  }
+  return row.length?{inline_keyboard:[row]}:null;
+}
+function bfClosingButton_(rows,act,month){
+  if(act==='sw'||act==='re'){
+    const out=bfClosingCommand_(month+(act==='sw'?' sweep':' ulang'),rows);
+    return Object.assign(out,{toast:act==='sw'?'Closing dicatat.':'Closing diperbarui.',label:'Selesai'});
+  }
+  if(act==='def'){
+    const out=bfDeficitCommand_('hapus '+month,rows);
+    return Object.assign(out,{toast:'Defisit dihapus.',label:'Defisit dihapus'});
+  }
+  throw new Error('Aksi closing tidak dikenali.');
+}
+function bfTryRenderClosingPng_(c,mode){
+  try{return typeof bfRenderClosingPng_==='function'?bfRenderClosingPng_(c,mode):null;}
+  catch(e){console.error('Render PNG closing: '+bfRedact_(e&&e.stack||e));return null;}
 }
 function bfSweepEvents_(month,amount,funds,auto){
   const closingDate=bfDate_(new Date(bfDateFromISO_(month+'-01').getFullYear(),bfDateFromISO_(month+'-01').getMonth()+1,0,12));
@@ -1149,17 +1212,13 @@ function bfSweepEvents_(month,amount,funds,auto){
 }
 function bfRenderClosing_(c,mode){
   const b=c.b,m=c.month,inc=b.income,pct=function(x){return inc>0?Math.round(x/inc*100)+'%':'—';};
-  const pad=function(v,w){v=String(v);return v.length>=w?v:' '.repeat(w-v.length)+v;};
-  const sign=function(n){return (n>=0?'+':'-')+bfNum_(Math.abs(n));};
-  const row=function(label,jatah,pakai,sisa){return (label+'        ').slice(0,7)+pad(bfNum_(jatah),10)+pad(bfNum_(pakai),10)+pad(sign(sisa),11);};
+  const manualSav=Math.max(0,c.manualContrib!==undefined?c.manualContrib:(b.netContrib-b.swept));
   const lines=[];
   lines.push((mode==='done'?'<b>Closing ':'<b>Preview closing ')+bfHtml_(bfMonthName_(m))+'</b>');
-  lines.push('<pre>'+['Pemasukan  '+pad(bfNum_(inc),20),'',
-    '       '+pad('Jatah',10)+pad('Pakai',10)+pad('Sisa',11),
-    row('Needs',b.planned[0],b.needs,c.needsLeft),
-    row('Wants',b.wantsBudget,b.wants,c.wantsLeft)].join('\n')+'</pre>');
+  lines.push('Pemasukan · <b>'+bfRp_(inc)+'</b>');
+  lines.push('Needs · '+bfRp_(b.needs)+' / '+bfRp_(b.planned[0])+' ('+pct(b.needs)+')');
+  lines.push('Wants · '+bfRp_(b.wants)+' / '+bfRp_(b.wantsBudget)+' ('+pct(b.wants)+')');
   if(b.wantsCut>0)lines.push('<i>Wants dipotong '+bfRp_(b.wantsCut)+' (defisit '+bfHtml_(bfMonthName_(bfPrevMonth_(m)))+')</i>');
-  lines.push('Aktual: Needs '+pct(b.needs)+' · Wants '+pct(b.wants)+(c.unknown?' · Belum kategori '+pct(c.unknown):''));
   lines.push('');
   if(mode==='done'){
     if(c.swept>0){
@@ -1170,51 +1229,58 @@ function bfRenderClosing_(c,mode){
     const estPlan=c.sweep>0?bfDistributeEmergencyOverflow_(c.s.funds,c.sweep):[];
     lines.push('Estimasi sapu · <b>'+bfRp_(c.sweep)+'</b>'+(estPlan.length&&!(estPlan.length===1&&estPlan[0].fund==='emergency')?' '+bfHtml_(bfFormatSweepPlan_(estPlan)):'')+(c.swept>0?' (tercatat '+bfRp_(c.swept)+')':''));
   }
+  lines.push('Saving · manual '+bfRp_(manualSav)+' · closing '+bfRp_(mode==='done'?c.swept:c.sweep)+' (target '+bfRp_(b.planned[2])+')');
+  lines.push('Investment · '+bfInvestText_(c.iv||bfInvestPlan_(c.idx||c.rows),m,b.planned[3]));
   if(c.unknown)lines.push(bfRp_(c.unknown)+' belum berkategori');
   if(c.needsLeft<0)lines.push('Needs lebih '+bfRp_(-c.needsLeft));
   if(b.wantsForgiven&&c.wantsLeft<0)lines.push('Wants lebih '+bfRp_(-c.wantsLeft)+' (potongan dihapus)');
   else if(b.wantsDeficit>0)lines.push('Wants lebih '+bfRp_(b.wantsDeficit)+' → dipotong bulan depan');
-  lines.push('Saving · '+bfRp_(b.netContrib+(mode==='done'?0:c.sweep-c.swept))+' / '+bfRp_(b.planned[2]));
-  lines.push('Investment · '+bfInvestText_(bfInvestPlan_(c.idx||c.rows),m,b.planned[3]));
+  if(c.cappedByFree&&(c.investReserve>0||c.buffer>0)){
+    lines.push('<i>Dibatasi kas bebas (invest '+bfRp_(c.investReserve)+' · buffer '+bfRp_(c.buffer)+')</i>');
+  }
   if(mode==='done')lines.push('\nKas '+bfRp_(c.s.total)+' · Bebas '+bfRp_(c.s.free));
-  const hints=[],arg=bfMonthArg_(m);
-  if(mode==='done'){
-    if(b.wantsDeficit>0&&!b.wantsForgiven)hints.push('/defisit hapus'+arg);
-    hints.push('/closing'+arg+' ulang');
-    if(c.sweeps.length)hints.push('/batal '+c.sweeps[c.sweeps.length-1].id);
-  } else if(c.sweeps.length)hints.push(c.sweep!==c.swept?'/closing'+arg+' ulang':'Sapu sudah sesuai');
-  else hints.push(m<bfMonth_()?'/closing'+arg+' sweep':'Otomatis tanggal '+BF.closingDay);
-  lines.push('<i>'+bfHtml_(hints.join(' · '))+'</i>');
   return lines.join('\n');
 }
 function bfClosingCommand_(p,rows){
+  const bm=String(p||'').trim().match(/^buffer(?:\s+(.+))?$/i);
+  if(bm){
+    if(!bm[1])return {text:'<b>Buffer closing</b>\nSaat ini <b>'+bfRp_(bfClosingBuffer_())+'</b>\n<i>Ubah: /closing buffer 200k (atau 0 untuk tanpa buffer)</i>'};
+    const amt=bfMoneyInput_(bm[1]);
+    PropertiesService.getScriptProperties().setProperty('BF_CLOSING_BUFFER',String(amt));
+    return {text:'<b>Buffer closing disimpan</b>\n<b>'+bfRp_(amt)+'</b>'};
+  }
   const parts=p.split(/\s+/).filter(Boolean),given=parts.filter(function(x){return /^\d{4}-\d\d$/.test(x);})[0];
   const action=(parts.filter(function(x){return !/^\d{4}-\d\d$/.test(x);})[0]||'').toLowerCase();
   const month=given||(action?bfPrevMonth_(bfMonth_()):bfMonth_()),arg=bfMonthArg_(month);
   const c=bfClosing_(rows,month);
-  if(!action)return {text:bfRenderClosing_(c,'preview')};
-  bfAssert_(action==='sweep'||action==='ulang','Gunakan /closing (preview bulan ini), /closing ulang (hitung ulang bulan lalu), atau /closing 2026-10.');
+  if(!action){
+    return {photo:bfTryRenderClosingPng_(c,'preview'),caption:bfClosingCaption_(c,'preview'),
+      text:bfRenderClosing_(c,'preview'),markup:bfClosingMarkup_(c,'preview')};
+  }
+  bfAssert_(action==='sweep'||action==='ulang','Gunakan /closing (preview), /closing ulang, /closing buffer 200k, atau /closing 2026-10.');
   bfAssert_(month<bfMonth_(),'Sapu hanya bisa setelah bulan '+month+' selesai. Kirim /closing untuk preview.');
   bfAssert_(c.s.hasOpening,'Belum ada saldo awal.');
   if(action==='sweep'){
     bfAssert_(!c.sweeps.length,'Bulan ini sudah disapu '+bfRp_(c.swept)+'. Untuk menghitung ulang: /closing'+arg+' ulang.');
     bfAssert_(c.sweep>0,'Tidak ada sisa yang bisa disapu.');
     const evs=bfSweepEvents_(month,c.sweep,c.s.funds,false);
-    const plan=evs.map(function(e){return {fund:e.fund,amount:e.amount};});
-    return bfResult_(evs,rows,'<b>Closing dicatat</b>\nSapu '+bfRp_(c.sweep)+' '+bfHtml_(bfFormatSweepPlan_(plan)));
+    bfCheckState_(bfApply_(rows,evs));
+    const after=bfClosing_(bfApply_(rows,evs),month);
+    return {events:evs,photo:bfTryRenderClosingPng_(after,'done'),caption:bfClosingCaption_(after,'done'),
+      text:bfRenderClosing_(after,'done'),markup:bfClosingMarkup_(after,'done')};
   }
   const cancelEvents=c.sweeps.map(function(r){return bfNew_('Cancel','Hitung ulang closing #'+r.id,0,{meta:{ref:r.id,via:'closing'}});});
   const events=cancelEvents.slice();
-  let plan=[];
   if(c.sweep>0){
     const fundsAfterCancel=bfFunds_(bfApply_(rows,cancelEvents));
-    const sweepEvs=bfSweepEvents_(month,c.sweep,fundsAfterCancel,false);
-    plan=sweepEvs.map(function(e){return {fund:e.fund,amount:e.amount};});
-    sweepEvs.forEach(function(e){events.push(e);});
+    bfSweepEvents_(month,c.sweep,fundsAfterCancel,false).forEach(function(e){events.push(e);});
   }
   bfAssert_(events.length>0,'Belum ada sapu dan tidak ada sisa yang bisa disapu.');
   bfAssert_(c.sweep!==c.swept,'Sapu '+bfHtml_(bfMonthName_(month))+' sudah sesuai: '+bfRp_(c.swept)+'.');
-  return bfResult_(events,rows,'<b>Closing diperbarui</b>\n'+bfHtml_(bfMonthName_(month))+' · '+bfRp_(c.swept)+' → <b>'+bfRp_(c.sweep)+'</b>'+(plan.length?' '+bfHtml_(bfFormatSweepPlan_(plan)):''));
+  bfCheckState_(bfApply_(rows,events));
+  const after=bfClosing_(bfApply_(rows,events),month);
+  return {events:events,photo:bfTryRenderClosingPng_(after,'done'),caption:bfClosingCaption_(after,'done'),
+    text:bfRenderClosing_(after,'done'),markup:bfClosingMarkup_(after,'done')};
 }
 function bfDeficitCommand_(p,rows){
   const now=bfMonth_(),carry=bfCarry_(rows,now);
@@ -1243,7 +1309,7 @@ function bfDeficitCommand_(p,rows){
 function bfAutoClosing_(chat,p){
   const today=bfDate_(),day=Number(today.slice(8,10)),month=bfPrevMonth_(today.slice(0,7)),key='BF_CLOSING_SENT_'+month;
   if(day<BF.closingDay||p.getProperty(key))return false;
-  let changed=false,text=null;
+  let changed=false,text=null,caption=null,markup=null,photo=null;
   const lock=LockService.getScriptLock();lock.waitLock(25000);
   try{
     const rows=bfAll_(),start=bfStartMonth_(rows);
@@ -1256,8 +1322,12 @@ function bfAutoClosing_(chat,p){
       changed=true;c=bfClosing_(bfAll_(),month);
     }
     text=bfRenderClosing_(c,'done');
+    caption=bfClosingCaption_(c,'done');
+    markup=bfClosingMarkup_(c,'done');
+    photo=bfTryRenderClosingPng_(c,'done');
   } finally {lock.releaseLock();}
-  bfSend_(chat,text);
+  if(photo)bfSendPhoto_(chat,photo,caption,markup,text);
+  else bfSend_(chat,text,markup);
   p.setProperty(key,new Date().toISOString());
   return changed;
 }
@@ -1624,6 +1694,21 @@ function bfSend_(chat,text,markup){
   const params={chat_id:String(chat),text:String(text||'').slice(0,3990),parse_mode:'HTML',disable_web_page_preview:true};
   if(markup)params.reply_markup=markup;
   return bfTelegram_('sendMessage',params);
+}
+function bfSendPhoto_(chat,blob,caption,markup,fallbackText){
+  if(!blob)return bfSend_(chat,fallbackText||caption||'',markup);
+  const url='https://api.telegram.org/bot'+bfProp_('BOT_TOKEN',true)+'/sendPhoto';
+  const payload={chat_id:String(chat),photo:blob,caption:String(caption||'').slice(0,1020),parse_mode:'HTML'};
+  if(markup)payload.reply_markup=JSON.stringify(markup);
+  try{
+    const res=UrlFetchApp.fetch(url,{method:'post',payload:payload,muteHttpExceptions:true});
+    const data=JSON.parse(res.getContentText());
+    if(!data.ok)throw new Error(String(data.description||res.getResponseCode()));
+    return data;
+  }catch(e){
+    console.error('Telegram sendPhoto: '+bfRedact_(e&&e.message||e));
+    return bfSend_(chat,fallbackText||caption||'',markup);
+  }
 }
 function backupNow(){
   const name='ARCA_BACKUP_'+bfDate_(null,'yyyy-MM-dd_HH-mm-ss');
@@ -2024,7 +2109,8 @@ function doPost(e){
       try{bfTelegram_('editMessageReplyMarkup',{chat_id:chat,message_id:output.gmailCard.msgId,reply_markup:{inline_keyboard:[[{text:output.gmailCard.label,callback_data:'g:ok'}]]}});}
       catch(e){console.error('Edit kartu gmail: '+bfRedact_(e&&e.message||e));}
     }
-    if(output&&output.text)bfSend_(chat,output.text,output.markup);
+    if(output&&output.photo)bfSendPhoto_(chat,output.photo,output.caption,output.markup,output.text);
+    else if(output&&output.text)bfSend_(chat,output.text,output.markup);
     if(changed){try{const now=bfAll_();bfRefreshDashboard_(now);bfRefreshAnalytics_(now);bfRefreshLoans_(now);}catch(d){console.error('Dashboard refresh: '+bfRedact_(d&&d.stack||d));}}
   } catch(err){
     console.error(bfRedact_(err&&err.stack||err));
