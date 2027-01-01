@@ -3,14 +3,14 @@
  * - Single-pass index (bfIndex_) agar kalkulasi ledger cepat meski baris ribuan.
  * - Siklus sinking fund lengkap: event FundClose + command `hapus fund <nama>` / `/hapusfund <nama>`.
  * - Target Emergency + auto-spillover: Emergency → sinking fund → Siap Invest (+ auto-tarik saat setor investasi).
- * - Closing v2: sapu Saving + sisa Needs/Wants (sisakan jatah Invest + buffer Bebas), struk PNG gelap + tombol inline.
+ * - Closing v2: sapu Saving + sisa Needs/Wants (sisakan jatah Invest), struk PNG gelap + tombol inline.
  * - Edit, kategorikan, subkategori, & batal berdasarkan deskripsi (tanpa wajib hafal #ID) + inline picker.
  * - Aturan otomatis (/aturan) ikut mengingat alias merchant, kategori, & subkategori + kamus QRIS Indonesia.
  * - Rekonsiliasi saldo per kantong + snapshot (Mini App & /sesuaikan).
  * - Auto-baca email transaksi Gmail (wondr, Jago, BSI, Flip, deposit Pluang) -> konfirmasi 1-tap & balas kartu Telegram.
  * Format kolom sheet Transactions (A:M) tidak berubah. */
 const BF = {
-  name:'Arca', version:'2.5.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:1, investFund:'siap invest', closingBuffer:200000,
+  name:'Arca', version:'2.5.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:1, investFund:'siap invest',
   analytics:'Analytics', help:'README', defaultAccount:'Utama',
   headers:['Tanggal','Deskripsi','Nominal (Rp)','Kategori','Update ID','Jenis','Fund','Status','Akun','Subkategori','Tujuan','Meta JSON','Tanggal Efektif'],
   categories:['Needs','Wants','Uncategorized'],
@@ -1139,12 +1139,6 @@ function bfBudgetEff_(rowsOrIdx,month){
   b.wantsDeficit=c?c.deficit:Math.max(0,b.wants-b.planned[1]);b.wantsForgiven=!!(c&&c.forgiven);
   return b;
 }
-function bfClosingBuffer_(){
-  const raw=PropertiesService.getScriptProperties().getProperty('BF_CLOSING_BUFFER');
-  if(raw===null||raw==='')return BF.closingBuffer;
-  const n=Number(raw);
-  return Number.isFinite(n)&&n>=0?Math.round(n):BF.closingBuffer;
-}
 function bfClosing_(rowsOrIdx,month){
   const idx=bfIndex_(rowsOrIdx),b=bfBudgetEff_(idx,month),s=bfAccounts_(idx),iv=bfInvestPlan_(idx);
   const sweeps=(idx.byMonth[month]||[]).filter(function(r){return r.kind==='Sweep'&&r.meta.month===month;});
@@ -1156,13 +1150,12 @@ function bfClosing_(rowsOrIdx,month){
   const sweepTarget=savingLeft+budgetPool;
   const siapBal=(s.funds[BF.investFund]&&s.funds[BF.investFund].balance)||0;
   const investReserve=Math.max(0,iv.due-siapBal);
-  const buffer=bfClosingBuffer_();
-  const available=Math.max(0,s.free+swept-investReserve-buffer);
+  const available=Math.max(0,s.free+swept-investReserve);
   const sweep=s.hasOpening?Math.min(sweepTarget,available):0;
   return {month:month,rows:idx.raw,idx:idx,b:b,s:s,iv:iv,sweeps:sweeps,swept:swept,
     needsLeft:needsLeft,wantsLeft:wantsLeft,unknown:unknown,
     manualContrib:manualContrib,savingLeft:savingLeft,budgetPool:budgetPool,
-    sweepTarget:sweepTarget,investReserve:investReserve,buffer:buffer,
+    sweepTarget:sweepTarget,investReserve:investReserve,
     cappedByFree:sweep<sweepTarget,sweep:sweep};
 }
 function bfClosingCaption_(c,mode){
@@ -1235,20 +1228,13 @@ function bfRenderClosing_(c,mode){
   if(c.needsLeft<0)lines.push('Needs lebih '+bfRp_(-c.needsLeft));
   if(b.wantsForgiven&&c.wantsLeft<0)lines.push('Wants lebih '+bfRp_(-c.wantsLeft)+' (potongan dihapus)');
   else if(b.wantsDeficit>0)lines.push('Wants lebih '+bfRp_(b.wantsDeficit)+' → dipotong bulan depan');
-  if(c.cappedByFree&&(c.investReserve>0||c.buffer>0)){
-    lines.push('<i>Dibatasi kas bebas (invest '+bfRp_(c.investReserve)+' · buffer '+bfRp_(c.buffer)+')</i>');
+  if(c.cappedByFree&&c.investReserve>0){
+    lines.push('<i>Dibatasi kas bebas (cadangan invest '+bfRp_(c.investReserve)+')</i>');
   }
   if(mode==='done')lines.push('\nKas '+bfRp_(c.s.total)+' · Bebas '+bfRp_(c.s.free));
   return lines.join('\n');
 }
 function bfClosingCommand_(p,rows){
-  const bm=String(p||'').trim().match(/^buffer(?:\s+(.+))?$/i);
-  if(bm){
-    if(!bm[1])return {text:'<b>Buffer closing</b>\nSaat ini <b>'+bfRp_(bfClosingBuffer_())+'</b>\n<i>Ubah: /closing buffer 200k (atau 0 untuk tanpa buffer)</i>'};
-    const amt=bfMoneyInput_(bm[1]);
-    PropertiesService.getScriptProperties().setProperty('BF_CLOSING_BUFFER',String(amt));
-    return {text:'<b>Buffer closing disimpan</b>\n<b>'+bfRp_(amt)+'</b>'};
-  }
   const parts=p.split(/\s+/).filter(Boolean),given=parts.filter(function(x){return /^\d{4}-\d\d$/.test(x);})[0];
   const action=(parts.filter(function(x){return !/^\d{4}-\d\d$/.test(x);})[0]||'').toLowerCase();
   const month=given||(action?bfPrevMonth_(bfMonth_()):bfMonth_()),arg=bfMonthArg_(month);
@@ -1257,7 +1243,7 @@ function bfClosingCommand_(p,rows){
     return {photo:bfTryRenderClosingPng_(c,'preview'),caption:bfClosingCaption_(c,'preview'),
       text:bfRenderClosing_(c,'preview'),markup:bfClosingMarkup_(c,'preview')};
   }
-  bfAssert_(action==='sweep'||action==='ulang','Gunakan /closing (preview), /closing ulang, /closing buffer 200k, atau /closing 2026-10.');
+  bfAssert_(action==='sweep'||action==='ulang','Gunakan /closing (preview), /closing ulang, atau /closing 2026-10.');
   bfAssert_(month<bfMonth_(),'Sapu hanya bisa setelah bulan '+month+' selesai. Kirim /closing untuk preview.');
   bfAssert_(c.s.hasOpening,'Belum ada saldo awal.');
   if(action==='sweep'){

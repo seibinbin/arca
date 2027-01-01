@@ -414,7 +414,7 @@ function bfRenderClosingPng_(c, mode) {
 
   // Compute dynamic layout heights
   const W = 760, PAD = 32, CW = W - PAD * 2;
-  const hasNote = !!(c.cappedByFree && (c.investReserve > 0 || c.buffer > 0)) || (c.unknown > 0);
+  const hasNote = !!(c.cappedByFree && c.investReserve > 0) || (c.unknown > 0);
   const heroH = hasNote ? 256 : 228;
   const budgetH = 428;
   const footerH = 92;
@@ -487,11 +487,8 @@ function bfRenderClosingPng_(c, mode) {
   if (hasNote) {
     const noteParts = [];
     if (c.unknown > 0) noteParts.push(bfRp_(c.unknown) + ' belum berkategori');
-    if (c.cappedByFree) {
-      const held = [];
-      if (c.investReserve > 0) held.push('invest ' + bfRp_(c.investReserve));
-      if (c.buffer > 0) held.push('buffer ' + bfRp_(c.buffer));
-      if (held.length) noteParts.push('Dibatasi kas bebas (' + held.join(' · ') + ')');
+    if (c.cappedByFree && c.investReserve > 0) {
+      noteParts.push('Dibatasi kas bebas (cadangan invest ' + bfRp_(c.investReserve) + ')');
     }
     bfDrawText_(cv, bfFitText_(noteParts.join(' · '), 'sm', CW - 56), PAD + 28, y + 226, 'sm', '#F5C76A', 'left');
   }
@@ -591,9 +588,6 @@ function bfRenderClosingPng_(c, mode) {
   bfFillRoundRect_(cv, fx2, y, fw, footerH, 20, '#161619', 1);
   bfStrokeRoundRect_(cv, fx2, y, fw, footerH, 20, 1, '#26262C', 1);
   bfDrawText_(cv, 'Uang Bebas', fx2 + 24, y + 18, 'sm', '#8E92A0', 'left');
-  if (c.buffer > 0) {
-    bfDrawText_(cv, 'buffer ' + bfRp_(c.buffer), fx2 + fw - 24, y + 18, 'sm', '#6D7282', 'right');
-  }
   bfDrawText_(cv, bfRp_(c.s.free), fx2 + 24, y + 44, 'md', c.s.free > 0 ? '#6EE7B7' : '#F5C76A', 'left');
 
   // Subtle footer line

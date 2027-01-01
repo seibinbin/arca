@@ -1148,7 +1148,7 @@ test('15. Auto-closing triggers automatically on day 1 via syncGmail and is idem
   assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_())['siap invest'].balance, 600000);
 });
 
-test('16. Closing v2 sweeps Saving + Needs left with invest reserve & configurable buffer, renders valid PNG receipt, and handles inline actions', () => {
+test('16. Closing v2 sweeps Saving + Needs left with invest reserve (no buffer), renders valid PNG receipt, and handles inline actions', () => {
   const h = createHarness({ now: '2026-11-10T05:00:00Z' });
   h.sendText('/saldoawal 1000000');
   h.sendText('2026-11-01 gajian 1103000'); // Invest 110,300, Wants 220,600
@@ -1169,7 +1169,7 @@ test('16. Closing v2 sweeps Saving + Needs left with invest reserve & configurab
   h.sendText('/sesuaikan ' + adjustTo);
   assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).free, 623780);
 
-  // Move to 2027-01-01 and run closing sweep (default buffer 200k + invest reserve 7k)
+  // Move to 2027-01-01 and run closing sweep (only reserves unpaid Invest 7k, no buffer)
   h.setNow('2027-01-01T01:00:00Z');
   const sweepOut = h.sendText('/closing 2026-12 sweep');
   assert.equal(sweepOut.photo.getContentType(), 'image/png');
@@ -1178,26 +1178,20 @@ test('16. Closing v2 sweeps Saving + Needs left with invest reserve & configurab
   assert.deepEqual(Array.from(pngBuf.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
   assert.equal(pngBuf.readUInt32BE(16), 760);
 
-  // Sweep = 623,780 - 7,000 (invest reserve) - 200,000 (buffer) = 416,780
-  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_()).monitor.balance, 416780);
-  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).free, 207000);
-  assert.match(sweepOut.caption, /Monitor Rp416\.780/);
-
-  // Optional: dump sample receipt PNG for visual inspection during test runs
-  if (process.env.ARC_DUMP_PNG) {
-    fs.writeFileSync(process.env.ARC_DUMP_PNG, pngBuf);
-  }
+  // Sweep = 623,780 - 7,000 (invest reserve) = 616,780 -> leaves exact 7,000 in Bebas
+  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_()).monitor.balance, 616780);
+  assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).free, 7000);
+  assert.match(sweepOut.caption, /Monitor Rp616\.780/);
 
   // Test inline "Hapus defisit" button on closing receipt
   const defCb = sweepOut.reply_markup.inline_keyboard[0].find((b) => b.callback_data.startsWith('c:def:')).callback_data;
   h.clickCallback(defCb);
   assert.equal(h.ctx.bfBudgetEff_(h.ctx.bfAll_(), '2026-12').wantsForgiven, true);
 
-  // Test /closing buffer 0 + /closing ulang -> sweeps 616,780, leaves exact 7,000 for Invest!
-  const bufRes = h.sendText('/closing buffer 0');
-  assert.match(bufRes.text, /Rp0/);
+  // Late Dec expense reduces Needs left & free cash -> /closing ulang adjusts Monitor cleanly
+  h.sendText('2026-12-28 makan 5000');
   const reRes = h.sendText('/closing 2026-12 ulang');
   assert.equal(reRes.photo.getContentType(), 'image/png');
-  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_()).monitor.balance, 616780);
+  assert.equal(h.ctx.bfFunds_(h.ctx.bfAll_()).monitor.balance, 611780);
   assert.equal(h.ctx.bfAccounts_(h.ctx.bfAll_()).free, 7000);
 });
