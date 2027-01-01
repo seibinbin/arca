@@ -646,7 +646,7 @@ test('9. Multi-pocket reconciliation via /sesuaikan (sum & labeled) and Mini App
   });
   assert.equal(res.ok, true);
   assert.equal(res.saldo.total, 1100000);
-  assert.equal(res.toast, 'Saldo sudah cocok');
+  assert.equal(res.toast, 'Balance already matches');
   assert.equal(res.pockets.items[0].amount, 550000);
 
   // Below reserved funds rejected

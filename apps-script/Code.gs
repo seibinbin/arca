@@ -1,4 +1,5 @@
-/** Arca v2.5.0 — Google Apps Script. All .gs files share one global scope.
+/** Arca v2.6.0 — Google Apps Script. All .gs files share one global scope.
+ * - Obsidian Swiss redesign + English UI for Mini App & Closing Receipt PNG (bot chat stays Indonesian).
  * - Rebrand ke Arca dengan kompatibilitas penuh terhadap sheet Transactions/Dashboard/Analytics/Loans lama.
  * - Single-pass index (bfIndex_) agar kalkulasi ledger cepat meski baris ribuan.
  * - Siklus sinking fund lengkap: event FundClose + command `hapus fund <nama>` / `/hapusfund <nama>`.
@@ -10,7 +11,7 @@
  * - Auto-baca email transaksi Gmail (wondr, Jago, BSI, Flip, deposit Pluang) -> konfirmasi 1-tap & balas kartu Telegram.
  * Format kolom sheet Transactions (A:M) tidak berubah. */
 const BF = {
-  name:'Arca', version:'2.5.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:1, investFund:'siap invest',
+  name:'Arca', version:'2.6.0', tz:'Asia/Jakarta', sheet:'Transactions', dashboard:'Dashboard', closingDay:1, investFund:'siap invest',
   analytics:'Analytics', help:'README', defaultAccount:'Utama',
   headers:['Tanggal','Deskripsi','Nominal (Rp)','Kategori','Update ID','Jenis','Fund','Status','Akun','Subkategori','Tujuan','Meta JSON','Tanggal Efektif'],
   categories:['Needs','Wants','Uncategorized'],
@@ -1793,71 +1794,71 @@ function bfMiniWrite_(rows,action,p){
   const idx=bfIndex_(rows),today=bfDate_();
   const requireDate=function(raw){
     const d=raw?String(raw):today;
-    bfAssert_(bfValidIsoDate_(d),'Tanggal tidak valid (format YYYY-MM-DD).');
+    bfAssert_(bfValidIsoDate_(d),'Invalid date (YYYY-MM-DD).');
     return d;
   };
   const requirePos=function(raw,msg){
     const n=bfParseAmount_(raw);
-    bfAssert_(bfPositive_(n),msg||'Nominal harus lebih dari 0.');
+    bfAssert_(bfPositive_(n),msg||'Amount must be greater than 0.');
     return n;
   };
   if(action==='create'){
     const kind=String(p.kind||'Expense'),at=requireDate(p.at);
-    const amount=requirePos(p.amount,'Nominal tidak valid.');
+    const amount=requirePos(p.amount,'Invalid amount.');
     const state=bfAccounts_(idx);
     if(kind==='Expense'){
       const desc=bfClean_(p.desc||'');
-      bfAssert_(!!desc&&desc.length<=120,'Deskripsi wajib diisi (maks. 120 karakter).');
+      bfAssert_(!!desc&&desc.length<=120,'Description is required (max 120 chars).');
       const rules=bfRules_(rows),rule=bfRuleFor_(rules,desc);
       const explicitCat=p.category==='Needs'||p.category==='Wants';
       const cat=explicitCat?p.category:((rule&&rule.category)||bfCat_(desc));
       const explicitSub=p.subcategory&&p.subcategory!=='Auto';
       const sub=explicitSub?bfClean_(p.subcategory):((rule&&rule.subcategory)||bfSub_(desc));
-      bfAssert_(sub.length<=50,'Subkategori maksimal 50 karakter.');
+      bfAssert_(sub.length<=50,'Subcategory max 50 chars.');
       const meta=(!explicitCat&&rule&&rule.key)?{catRule:rule.key}:{};
-      return {events:[bfNew_('Expense',desc,amount,{category:cat,subcategory:sub,at:at,meta:meta})],toast:'Pengeluaran dicatat'};
+      return {events:[bfNew_('Expense',desc,amount,{category:cat,subcategory:sub,at:at,meta:meta})],toast:'Expense recorded'};
     }
     if(kind==='Income'){
-      const desc=bfClean_(p.desc||'Pemasukan');
-      bfAssert_(!!desc&&desc.length<=120,'Deskripsi wajib diisi (maks. 120 karakter).');
+      const desc=bfClean_(p.desc||'Income');
+      bfAssert_(!!desc&&desc.length<=120,'Description is required (max 120 chars).');
       const alloc=bfBudgetParts_(amount,bfRatioAt_(idx,at));
-      return {events:[bfNew_('Income',desc,amount,{category:'Income',subcategory:'Income',at:at,meta:{allocation:alloc}})],toast:'Pemasukan dicatat'};
+      return {events:[bfNew_('Income',desc,amount,{category:'Income',subcategory:'Income',at:at,meta:{allocation:alloc}})],toast:'Income recorded'};
     }
     if(kind==='InvestmentBuy'){
-      return {events:bfInvestBuyEvents_(state,amount,at),toast:'Setoran investasi dicatat'};
+      return {events:bfInvestBuyEvents_(state,amount,at),toast:'Investment deposit recorded'};
     }
     if(kind==='InvestmentSell'){
-      bfAssert_(state.hasOpening,'Atur /saldoawal terlebih dahulu.');
-      return {events:[bfNew_('InvestmentSell','Tarik investasi',amount,{category:'Investment',at:at})],toast:'Penarikan investasi dicatat'};
+      bfAssert_(state.hasOpening,'Set /saldoawal first.');
+      return {events:[bfNew_('InvestmentSell','Tarik investasi',amount,{category:'Investment',at:at})],toast:'Investment withdrawal recorded'};
     }
     if(kind==='LoanBorrow'||kind==='LoanLend'){
       const due=p.due?bfLoanDate_(String(p.due)):'';
       const res=bfLoanOpen_(kind,String(p.person||''),amount,due,rows);
-      return {events:res.events,toast:kind==='LoanBorrow'?'Utang dicatat':'Piutang dicatat'};
+      return {events:res.events,toast:kind==='LoanBorrow'?'Debt recorded':'Receivable recorded'};
     }
-    throw new Error('Jenis transaksi tidak dikenali.');
+    throw new Error('Unknown transaction type.');
   }
   if(action==='categorize'){
     const cat=String(p.category||'');
-    bfAssert_(cat==='Needs'||cat==='Wants','Kategori harus Needs atau Wants.');
+    bfAssert_(cat==='Needs'||cat==='Wants','Category must be Needs or Wants.');
     const res=bfCategoryButton_(rows,String(p.id||''),cat);
-    return {events:res.events,toast:String(res.toast||'').replace(/^(?:✅|✓|✔️|↩️)\s*/u,'')};
+    return {events:res.events,toast:'Updated to '+cat};
   }
   if(action==='edit'){
     const id=String(p.id||'');
     const target=idx.effective.filter(function(r){return r.id===id;})[0];
-    bfAssert_(!!target,'Transaksi #'+id+' tidak ditemukan.');
-    bfAssert_(['Expense','FundExpense','Income','InvestmentBuy','InvestmentSell'].indexOf(target.kind)>=0,'Transaksi jenis '+target.kind+' tidak bisa diedit lewat sini.');
+    bfAssert_(!!target,'Transaction #'+id+' not found.');
+    bfAssert_(['Expense','FundExpense','Income','InvestmentBuy','InvestmentSell'].indexOf(target.kind)>=0,'Cannot edit '+target.kind+' here.');
     const patch={},isSpend=target.kind==='Expense'||target.kind==='FundExpense';
     if(p.desc!==undefined){
-      const d=bfClean_(p.desc);bfAssert_(!!d&&d.length<=120,'Deskripsi wajib diisi (maks. 120 karakter).');
+      const d=bfClean_(p.desc);bfAssert_(!!d&&d.length<=120,'Description is required (max 120 chars).');
       if(d!==target.desc)patch.desc=d;
     }
     if(p.amount!==undefined){
-      const amt=requirePos(p.amount,'Nominal harus lebih dari 0.');
+      const amt=requirePos(p.amount,'Amount must be greater than 0.');
       if(isSpend){
         const refunded=idx.effective.filter(function(r){return r.kind==='Refund'&&String(r.meta.ref)===target.id;}).reduce(function(n,r){return n+r.amount;},0);
-        bfAssert_(amt>=refunded,'Nominal baru lebih kecil dari total refund ('+bfRp_(refunded)+').');
+        bfAssert_(amt>=refunded,'New amount is below total refunded ('+bfRp_(refunded)+').');
       }
       if(amt!==target.amount)patch.amount=amt;
     }
@@ -1866,12 +1867,12 @@ function bfMiniWrite_(rows,action,p){
       if(at!==target.at)patch.at=at;
     }
     if(isSpend&&p.category!==undefined){
-      bfAssert_(p.category==='Needs'||p.category==='Wants'||p.category==='Uncategorized','Kategori tidak valid.');
+      bfAssert_(p.category==='Needs'||p.category==='Wants'||p.category==='Uncategorized','Invalid category.');
       if(p.category!==target.category)patch.category=p.category;
     }
     if(isSpend&&p.subcategory!==undefined){
       const sub=bfClean_(p.subcategory);
-      bfAssert_(!!sub&&sub.length<=50,'Subkategori tidak valid.');
+      bfAssert_(!!sub&&sub.length<=50,'Invalid subcategory.');
       if(sub!==target.subcategory)patch.subcategory=sub;
     }
     if(target.kind==='Income'&&(patch.amount!==undefined||patch.at!==undefined)){
@@ -1879,7 +1880,7 @@ function bfMiniWrite_(rows,action,p){
       const newAt=patch.at!==undefined?patch.at:target.at;
       patch.meta={allocation:bfBudgetParts_(newAmt,bfRatioAt_(idx,newAt))};
     }
-    bfAssert_(Object.keys(patch).length>0,'Tidak ada perubahan.');
+    bfAssert_(Object.keys(patch).length>0,'No changes.');
     let rule=null;
     const mKey=target.meta&&target.meta.merchantKey?bfRuleKey_(target.meta.merchantKey):'';
     if(target.kind==='Expense'&&p.saveRule!==false){
@@ -1896,93 +1897,94 @@ function bfMiniWrite_(rows,action,p){
     }
     const meta={ref:target.id,patch:patch};
     if(rule)meta.rule=rule;
-    return {events:[bfNew_('Correction','Koreksi #'+target.id,0,{meta:meta})],toast:'Transaksi diperbarui'};
+    return {events:[bfNew_('Correction','Koreksi #'+target.id,0,{meta:meta})],toast:'Transaction updated'};
   }
   if(action==='cancel'){
     const res=bfBatalById_(rows,String(p.id||''));
-    return {events:res.events,toast:'Transaksi dibatalkan'};
+    return {events:res.events,toast:'Transaction canceled'};
   }
   if(action==='fund_create'){
     const name=bfName_(p.name||'');
-    bfAssert_(bfValidName_(name),'Nama fund tidak valid (maks. 60 karakter).');
-    bfAssert_(name!=='emergency'&&name!==BF.investFund,'Fund '+bfFundLabel_(name)+' dikelola otomatis.');
+    bfAssert_(bfValidName_(name),'Invalid fund name (max 60 chars).');
+    bfAssert_(name!=='emergency'&&name!==BF.investFund,bfFundLabel_(name)+' is managed automatically.');
     let target=0;
     if(p.target!==null&&p.target!==undefined&&String(p.target).trim()!==''&&Number(p.target)!==0){
-      target=requirePos(p.target,'Target fund harus lebih dari 0.');
+      target=requirePos(p.target,'Fund target must be greater than 0.');
     }
-    return {events:[bfNew_('FundTarget','Target '+name,target,{fund:name,category:'Fund'})],toast:'Fund '+name+' disimpan'};
+    return {events:[bfNew_('FundTarget','Target '+name,target,{fund:name,category:'Fund'})],toast:'Fund '+name+' saved'};
   }
   if(action==='fund_target'){
     const name=bfName_(p.name||''),s=bfAccounts_(idx);
-    bfAssert_(bfValidName_(name),'Nama fund tidak valid.');
-    bfAssert_(name!==BF.investFund,'Siap Invest tidak memakai target manual.');
-    bfAssert_(name==='emergency'||(!!s.funds[name]&&!s.funds[name].closed),'Fund belum ada atau sudah ditutup.');
+    bfAssert_(bfValidName_(name),'Invalid fund name.');
+    bfAssert_(name!==BF.investFund,'Invest Pool does not use a manual target.');
+    bfAssert_(name==='emergency'||(!!s.funds[name]&&!s.funds[name].closed),'Fund does not exist or is closed.');
     let target=0;
     if(p.target!==null&&p.target!==undefined&&String(p.target).trim()!==''&&Number(p.target)!==0){
-      target=requirePos(p.target,'Target fund harus lebih dari 0.');
+      target=requirePos(p.target,'Fund target must be greater than 0.');
     }
     const ev=bfNew_('FundTarget','Target '+name,target,{fund:name,category:'Fund'});
-    return {events:[ev],toast:target>0?'Target '+name+' disimpan':'Target '+name+' dihapus'};
+    return {events:[ev],toast:target>0?'Target saved':'Target cleared'};
   }
   if(action==='fund_allocate'){
     const name=bfName_(p.name||''),amt=requirePos(p.amount),s=bfAccounts_(idx);
-    bfAssert_(s.hasOpening,'Atur /saldoawal terlebih dahulu.');
-    bfAssert_(name!==BF.investFund,'Siap Invest terisi otomatis dari kelebihan Emergency & sinking fund.');
-    bfAssert_(name==='emergency'||(!!s.funds[name]&&!s.funds[name].closed),'Fund belum ada atau sudah ditutup.');
-    bfAssert_(s.free>=amt,'Uang bebas tidak cukup ('+bfRp_(s.free)+').');
+    bfAssert_(s.hasOpening,'Set /saldoawal first.');
+    bfAssert_(name!==BF.investFund,'Invest Pool fills automatically from Emergency & fund overflow.');
+    bfAssert_(name==='emergency'||(!!s.funds[name]&&!s.funds[name].closed),'Fund does not exist or is closed.');
+    bfAssert_(s.free>=amt,'Not enough free cash ('+bfRp_(s.free)+').');
     if(name==='emergency'){
       const plan=bfDistributeEmergencyOverflow_(s.funds,amt);
       const events=plan.map(function(x){return bfNew_('FundAllocation','Alokasi '+x.fund,x.amount,{fund:x.fund,category:'Fund'});});
-      const msg=plan.length===1&&plan[0].fund==='emergency'?'Dialokasikan ke emergency':'Dialokasikan '+bfFormatSweepPlan_(plan);
+      const lbl=function(fn){return fn==='emergency'?'Emergency':(fn===BF.investFund?'Invest Pool':bfCap_(fn));};
+      const msg=plan.length===1&&plan[0].fund==='emergency'?'Allocated to Emergency':'Allocated · '+plan.map(function(x){return lbl(x.fund)+' '+bfRp_(x.amount);}).join(' · ');
       return {events:events,toast:msg};
     }
-    return {events:[bfNew_('FundAllocation','Alokasi '+name,amt,{fund:name,category:'Fund'})],toast:'Dialokasikan ke '+name};
+    return {events:[bfNew_('FundAllocation','Alokasi '+name,amt,{fund:name,category:'Fund'})],toast:'Allocated to '+bfCap_(name)};
   }
   if(action==='fund_release'){
     const name=bfName_(p.name||''),amt=requirePos(p.amount),f=bfFunds_(idx)[name];
-    bfAssert_(!!f&&f.balance>=amt,'Saldo fund '+name+' tidak cukup.');
-    return {events:[bfNew_('FundRelease','Tarik '+name,amt,{fund:name,category:'Fund'})],toast:'Dana ditarik dari '+name};
+    bfAssert_(!!f&&f.balance>=amt,'Insufficient '+bfCap_(name)+' balance.');
+    return {events:[bfNew_('FundRelease','Tarik '+name,amt,{fund:name,category:'Fund'})],toast:'Withdrawn from '+bfCap_(name)};
   }
   if(action==='fund_expense'){
     const name=bfName_(p.name||''),desc=bfClean_(p.desc||''),amt=requirePos(p.amount),at=requireDate(p.at);
-    bfAssert_(!!desc&&desc.length<=120,'Deskripsi belanja wajib diisi.');
+    bfAssert_(!!desc&&desc.length<=120,'Expense description is required.');
     const f=bfFunds_(idx)[name];
-    bfAssert_(!!f&&f.balance>=amt,'Saldo '+name+' tidak cukup.');
+    bfAssert_(!!f&&f.balance>=amt,'Insufficient '+bfCap_(name)+' balance.');
     const cat=(p.category==='Needs'||p.category==='Wants')?p.category:bfCat_(desc);
     const sub=(p.subcategory&&p.subcategory!=='Auto')?bfClean_(p.subcategory):bfSub_(desc);
-    return {events:[bfNew_('FundExpense',desc,amt,{fund:name,category:cat,subcategory:sub,at:at})],toast:'Belanja dari fund '+name+' dicatat'};
+    return {events:[bfNew_('FundExpense',desc,amt,{fund:name,category:cat,subcategory:sub,at:at})],toast:'Fund expense recorded'};
   }
   if(action==='fund_close'){
-    bfAssert_(p.confirm===true,'Konfirmasi diperlukan untuk menutup fund.');
+    bfAssert_(p.confirm===true,'Confirmation required to close fund.');
     const res=bfCloseFundAction_(rows,String(p.name||''),true);
-    return {events:res.events,toast:'Fund ditutup'};
+    return {events:res.events,toast:'Fund closed'};
   }
   if(action==='loan_pay'){
     const loan=bfLoanResolve_(rows,String(p.id||''),'');
     const amt=p.amount==='full'?loan.remaining:requirePos(p.amount);
     const res=bfLoanPay_(rows,loan,amt);
-    return {events:res.events,toast:'Pembayaran dicatat'};
+    return {events:res.events,toast:'Payment recorded'};
   }
   if(action==='ratio'){
     const ratio=Array.isArray(p.ratio)?p.ratio.map(Number):[];
-    bfAssert_(ratio.length===4&&ratio.every(function(n){return Number.isInteger(n)&&n>=0&&n<=100;})&&ratio.reduce(function(a,b){return a+b;},0)===100,'Total rasio harus 100%.');
+    bfAssert_(ratio.length===4&&ratio.every(function(n){return Number.isInteger(n)&&n>=0&&n<=100;})&&ratio.reduce(function(a,b){return a+b;},0)===100,'Ratio total must equal 100%.');
     const effective=p.effective==='next'?bfNextMonth_(today.slice(0,7))+'-01':today;
-    return {events:[bfNew_('BudgetRule','Rasio '+ratio.join('/'),0,{meta:{ratio:ratio,effective:effective}})],toast:'Rasio '+ratio.join('/')+' disimpan'};
+    return {events:[bfNew_('BudgetRule','Rasio '+ratio.join('/'),0,{meta:{ratio:ratio,effective:effective}})],toast:'Ratio '+ratio.join('/')+' saved'};
   }
   if(action==='reconcile'){
     const s=bfAccounts_(idx);
-    bfAssert_(s.hasOpening,'Atur /saldoawal terlebih dahulu.');
+    bfAssert_(s.hasOpening,'Set /saldoawal first.');
     const saved=bfSavePockets_(p.items);
     const total=saved.items.reduce(function(n,x){return n+x.amount;},0);
     const reason=bfClean_(p.reason||'')||'cek saldo kantong';
-    bfAssert_(reason.length<=80,'Alasan maksimal 80 karakter.');
-    bfAssert_(total>=s.reserved,'Saldo asli '+bfRp_(total)+' lebih kecil dari total Funds '+bfRp_(s.reserved)+'.');
+    bfAssert_(reason.length<=80,'Note max 80 chars.');
+    bfAssert_(total>=s.reserved,'Actual balance '+bfRp_(total)+' is below total in Funds '+bfRp_(s.reserved)+'.');
     const diff=total-s.total;
-    if(diff===0)return {events:[],toast:'Saldo sudah cocok'};
+    if(diff===0)return {events:[],toast:'Balance already matches'};
     const ev=bfNew_('BalanceAdjustment','Penyesuaian: '+reason,diff,{account:bfName_(BF.defaultAccount),category:'Balance',meta:{reason:reason,target:total,pockets:saved.items}});
-    return {events:[ev],toast:'Saldo disesuaikan ('+(diff>0?'+':'-')+bfRp_(Math.abs(diff))+')'};
+    return {events:[ev],toast:'Balance reconciled ('+(diff>0?'+':'-')+bfRp_(Math.abs(diff))+')'};
   }
-  throw new Error('Aksi tidak dikenali: '+action);
+  throw new Error('Unknown action: '+action);
 }
 function bfMiniApp_(e){
   let out;
@@ -1994,7 +1996,7 @@ function bfMiniApp_(e){
     if(action==='read'){
       out=bfMiniAppData_(bfAll_(),month);
     } else {
-      let rowsAfter=null,toastMsg='Berhasil.';
+      let rowsAfter=null,toastMsg='Done.';
       const lock=LockService.getScriptLock();lock.waitLock(25000);
       try{
         const rows=bfAll_();
